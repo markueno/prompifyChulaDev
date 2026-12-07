@@ -55,4 +55,9 @@ docs/instructions/Roadmap.md
 .cursorrules
 *.md
 !app/lib/design-md/*.md
+# The single internal engineering doc is tracked on purpose (private repo).
+!docs/INTERNAL.md
 graphify-out/
+
+# TLS material must never be committed again (a private key was previously tracked here).
+ssl_prompifycom/*.pem
