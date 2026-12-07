@@ -9,7 +9,8 @@ are indexed at the bottom.
 belong in `.env` on the machine that needs them.
 
 Last verified against the code: 2026-10-26. Sections 5 (TLS), 12, 14 and 15 updated 2026-11-17.
-Sections 8, 9 and 15 (new "Builder reliability" subsection) updated 2026-12-03.
+Sections 8, 9 and 15 (new "Builder reliability" subsection) updated 2026-12-03. Sections 14 and 15
+(release status, deploy order, what is left) updated 2026-12-07.
 
 ---
 
@@ -1078,7 +1079,9 @@ its own tenant's data; isolation is between tenants, not between an app and its 
 
 ### The server migration
 
-A move is expected. Things that travel badly:
+A move to Google Cloud is planned (late Nov – mid Dec 2026, then prompify.app hosting). Deploy the
+current release on the old server first and let it run a few days (section 15, item 0); migrate a
+known-good version. Things that travel badly:
 
 - **The OPS-1 reload loop travels with `docker-compose.prod.yaml`** (fixed in `19de558`). On the
   new host, confirm after its first renewal (about 60 days after issuing) that the served cert
@@ -1153,6 +1156,25 @@ cost and attack surface for zero benefit. Removing it means dropping the service
 
 ### Ordered
 
+0. **Deploy `1b2f454` to the current server — before the GCP migration.** Decided 2026-12-07.
+   Why first: the migration should move a version already proven in production, so a problem after
+   cutover is a host problem and not "new code or new host?". It also ships the security fix
+   `7f8c38a` and the builder fixes to users now instead of in weeks.
+   - Status 2026-12-07: both commits are local; the first push did **not** reach GitHub
+     (`origin` still at `7f8c38a`). Push again, check with `git ls-remote origin
+     feat/persistence-on-euleros`, then run section 5 (with the `pg_dump` backup: this release adds
+     `chat_thumbnails`).
+   - No manual SQL: `chat_thumbnails` is created by the app on first use (`CREATE TABLE IF NOT
+     EXISTS` in `database-postgresql.ts`); the project list falls back if it fails.
+   - The `git reset --hard` deletes `ssl_prompifycom/cert.pem` and `key.pem` from the server
+     checkout. That is intended: nginx uses `/etc/letsencrypt/live/prompify.com/` (the
+     `ssl_prompifycom` lines in `nginx-prod.conf` are commented out). The removed key was public
+     in git — treat it as compromised and never reuse it.
+   - Push the six template repos first (helpdesk `21a23e1`, appointments `e9584af`, landing
+     `9f6e15d`, inventory `3bcf1d99`, crm `fff9bd6`, projects `6c7a78f`), or new projects get the
+     old helper (no thumbnails / blank check, Helpdesk portal loads every ticket).
+   - After deploy: open a project, generate a small change, confirm the gallery tile and that
+     `reply usage:` lines appear in `docker logs prompify-app`.
 1. **DB-1 — make `createPostgresTables()` complete.** Clean up the orphan chats or make the
    `project_id` FK migration tolerant. Until this is fixed, every schema change risks a silent
    "column/relation does not exist" in production and the ensure-function workaround keeps growing.
@@ -1205,9 +1227,10 @@ cost and attack surface for zero benefit. Removing it means dropping the service
 
 Came out of the user's local template tests: a generation "crashed" mid-demo, and an existing app
 (chat `45487f5f-…`, "Team Attendance & Meeting Scheduler", Appointments template) got a dashboard
-request that broke the build and later produced nothing. **Everything below is local and
-uncommitted** — it ships with the next Prompify deploy (explicit paths only; the index holds the
-user's own staged work).
+request that broke the build and later produced nothing. **Committed 2026-12-07** on
+`feat/persistence-on-euleros` as `5e44bad` (docs move, old landing page, lock file and leaked SSL
+files removed) and `1b2f454` (everything below). Not on production until the deploy in section 15
+item 0 runs.
 
 #### Root causes found
 
@@ -1288,7 +1311,7 @@ after 2 attempts as designed — the fixes failed only because of cause 4, fixed
   determined can still list the tables through the proxy. Real privacy needs CAP-1 (end-user
   identity / row rules).
 
-#### Done 2026-12-04 (the four small open items; local, uncommitted in Prompify)
+#### Done 2026-12-04 (the four small open items; committed in `1b2f454`)
 
 - **Token cost explained and reduced.** The 141k "prompt tokens" on the first CRM message is the
   sum of three calls (chat summary ~12k, file picker ~15k, main reply ~85–100k: system prompt ~9k,
