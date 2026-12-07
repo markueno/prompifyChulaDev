@@ -20,10 +20,10 @@ describe('VERTICAL_TEMPLATES', () => {
     expect(Object.keys(VERTICAL_TEMPLATES).sort()).toEqual([
       'appointment',
       'crm',
-      'hr',
+      'helpdesk',
       'inventory',
-      'knowledge',
       'landing',
+      'projects',
     ]);
   });
 

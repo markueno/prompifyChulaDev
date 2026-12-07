@@ -13,6 +13,7 @@ import { extractPropertiesFromMessage } from '~/lib/.server/llm/utils';
 import { optionalAuth, isAuthDisabled } from '~/lib/auth';
 import {
   saveChat,
+  saveReplyIfMissing,
   insertTokenUsageAndConsume,
   getTokenBalanceRemainingForCompany,
   getWorkspaceTokenCap,
@@ -262,6 +263,9 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
    */
   let continuations = 0;
 
+  // The reply so far, across continuations — kept on the server when the model finishes.
+  const replySegments: string[] = [];
+
   const cumulativeUsage = {
     completionTokens: 0,
     promptTokens: 0,
@@ -425,8 +429,20 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
         // Stream the text
         const options: StreamingOptions = {
           toolChoice: 'none',
-          onFinish: async ({ text: content, finishReason, usage }) => {
+          onFinish: async ({ text: content, finishReason, usage, providerMetadata }) => {
             logger.debug('usage', JSON.stringify(usage));
+
+            /*
+             * DeepSeek bills input that repeats the previous request's start (its prompt cache) at a
+             * fraction of the price; log how much hit, so the real cost per message is visible.
+             */
+            const cache = providerMetadata?.deepseek;
+
+            logger.info(
+              `reply usage: prompt ${usage?.promptTokens ?? '?'}, completion ${usage?.completionTokens ?? '?'}` +
+                (cache ? `, cache ${JSON.stringify(cache)}` : '') +
+                ` | all calls this message: prompt ${cumulativeUsage.promptTokens + (usage?.promptTokens || 0)}`
+            );
 
             if (usage) {
               cumulativeUsage.completionTokens += usage.completionTokens || 0;
@@ -434,8 +450,22 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
               cumulativeUsage.totalTokens += usage.totalTokens || 0;
             }
 
+            replySegments.push(content);
+
             if (finishReason !== 'length') {
               const totalTokens = cumulativeUsage.totalTokens;
+
+              /*
+               * Keep the reply even if the builder tab cannot save it (asleep, closed, signed out).
+               * The model call is not tied to the browser's connection, so this runs either way.
+               */
+              if (user?.id && chatId && triggeringMessageId && replySegments.join('').trim()) {
+                saveReplyIfMissing(chatId, user.id, triggeringMessageId, replySegments.join(''))
+                  .then(outcome =>
+                    logger.info(`reply ${outcome === 'saved' ? 'saved by the server' : 'already saved by the browser'}`)
+                  )
+                  .catch(e => logger.warn('Could not keep the reply on the server', e));
+              }
 
               if (user?.id && chatId && triggeringMessageId && totalTokens > 0) {
                 const lastUserMessage = messages.filter((x: any) => x.role === 'user').slice(-1)[0];

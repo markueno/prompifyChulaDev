@@ -2,6 +2,9 @@ import ignore from 'ignore';
 import type { ProviderInfo } from '~/types/model';
 import type { Template } from '~/types/template';
 import { STARTER_TEMPLATES } from './constants';
+import { applyWizardChoices, wizardGuides } from '~/lib/template-customize';
+import { DESIGN_SYSTEMS } from '~/lib/design-systems';
+import type { WizardChoices } from '~/lib/stores/vertical';
 
 const starterTemplateSelectionPrompt = (templates: Template[]) => `
 You are an experienced developer who helps people choose the best starter template for their projects.
@@ -173,7 +176,7 @@ const getGitHubRepoContent = async (repoName: string): Promise<{ name: string; p
   }
 };
 
-export async function getTemplates(templateName: string, title?: string) {
+export async function getTemplates(templateName: string, title?: string, choices?: WizardChoices | null) {
   const template = STARTER_TEMPLATES.find(t => t.name == templateName);
 
   if (!template) {
@@ -198,6 +201,10 @@ export async function getTemplates(templateName: string, title?: string) {
   // exclude    .bolt
   filteredFiles = filteredFiles.filter(x => x.path.startsWith('.bolt') == false);
 
+  // Apply the wizard's theme and audience to the template's own files (template-customize.ts).
+  const customized = applyWizardChoices(filteredFiles, choices);
+  filteredFiles = customized.files;
+
   // check for ignore file in .bolt folder
   const templateIgnoreFile = files.find(x => x.path.startsWith('.bolt') && x.name == 'ignore');
 
@@ -218,9 +225,18 @@ export async function getTemplates(templateName: string, title?: string) {
     filesToImport.ignoreFile = ignoredFiles;
   }
 
+  /*
+   * The template's read-only list goes into the project as .bolt/ignore, so the builder can refuse
+   * AI writes to those files (workbench.ts) and the server can name them on every message
+   * (stream-text.ts) — the list below in the first user message is gone after the first reply.
+   */
+  const projectFiles = templateIgnoreFile
+    ? [...filesToImport.files, { path: '.bolt/ignore', content: templateIgnoreFile.content }]
+    : filesToImport.files;
+
   const assistantMessage = `
 <boltArtifact id="imported-files" title="${title || 'Importing Starter Files'}" type="bundled">
-${filesToImport.files
+${projectFiles
   .map(
     file =>
       `<boltAction type="file" filePath="${file.path}">
@@ -239,6 +255,25 @@ TEMPLATE INSTRUCTIONS:
 ${templatePromptFile.content}
 
 IMPORTANT: Dont Forget to install the dependencies before running the app
+---
+`;
+  }
+
+  // The template's wizard mapping files (.bolt/wizard), only the sections matching the answers.
+  const guides = wizardGuides(files, choices, brand => DESIGN_SYSTEMS[brand]);
+
+  if (guides) {
+    userMessage += `
+HOW TO APPLY THE USER'S DESCRIPTION AND CHOICES TO THIS TEMPLATE:
+${guides}
+---
+`;
+  }
+
+  if (customized.applied.length > 0) {
+    userMessage += `
+ALREADY APPLIED BY PROMPIFY from the user's choices (keep these; do not undo or override them):
+${customized.applied.map(line => `- ${line}`).join('\n')}
 ---
 `;
   }
@@ -276,8 +311,11 @@ If you need to make changes to functionality, create new files instead of modify
 ---
 template import is done, and you can now use the imported files,
 edit only the files that need to be changed, and you can create new files as needed.
-NO NOT EDIT/WRITE ANY FILES THAT ALREADY EXIST IN THE PROJECT AND DOES NOT NEED TO BE MODIFIED
+DO NOT EDIT/WRITE ANY FILES THAT ALREADY EXIST IN THE PROJECT AND DO NOT NEED TO BE MODIFIED
 ---
+PRIORITY: my original request comes first. Its description and choices (style, colours, who uses
+the app) override the template's defaults; the template instructions above say how the project is
+organised and how to apply them.
 Now that the Template is imported please continue with my original request
 `;
 

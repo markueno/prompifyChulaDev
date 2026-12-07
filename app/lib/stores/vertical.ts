@@ -1,8 +1,8 @@
 import { atom } from 'nanostores';
 
 /**
- * The vertical the user picked in the prompting wizard — 'crm', 'inventory', 'hr', 'appointment',
- * 'knowledge', 'landing' — or null when they typed a free-form description instead.
+ * The vertical the user picked in the prompting wizard — 'crm', 'inventory', 'projects', 'helpdesk',
+ * 'appointment', 'landing' — or null when they typed a free-form description instead.
  *
  * It exists because the wizard's answers were local `useState` and the component unmounts the
  * moment a chat starts, so the only thing that survived was the archetype prose baked into the
@@ -14,6 +14,20 @@ import { atom } from 'nanostores';
  * carry one string.
  */
 export const selectedVertical = atom<string | null>(null);
+
+/**
+ * The wizard answers a template can apply directly: who uses the app, the colour palette (null when
+ * the user skipped it, so the style's own colours are used) and the style answers (brand ids, the
+ * first one leads). Set together with selectedVertical when the wizard completes; read by
+ * Chat.client when it imports the template (see app/lib/template-customize.ts).
+ */
+export interface WizardChoices {
+  audience: 'team' | 'customers' | 'both' | null;
+  palette: [string, string, string] | null;
+  brands: string[];
+}
+
+export const wizardChoices = atom<WizardChoices | null>(null);
 
 /**
  * Which starter template each vertical should build on.
@@ -33,12 +47,12 @@ export const selectedVertical = atom<string | null>(null);
  * and the truncation is harmless.
  */
 export const VERTICAL_TEMPLATES: Record<string, string> = {
-  crm: 'bolt-vite-react',
-  inventory: 'bolt-vite-react',
-  hr: 'bolt-vite-react',
-  appointment: 'bolt-vite-react',
-  knowledge: 'bolt-vite-react',
-  landing: 'bolt-vite-react',
+  crm: 'prompify-crm',
+  inventory: 'prompify-warehouse',
+  projects: 'prompify-projects',
+  helpdesk: 'prompify-helpdesk',
+  appointment: 'prompify-appointments',
+  landing: 'prompify-landing',
 };
 
 /** The template for a vertical, or null when the vertical is unknown or none was chosen. */

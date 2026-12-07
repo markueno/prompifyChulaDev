@@ -69,6 +69,8 @@ services:
       # Rollback: set target back to `bolt-ai-production` and command to `pnpm run dev --host`.
       target: bolt-ai-prod-node
     container_name: prompify-app
+    # Every other service had this; without it a crashed app stayed down until restarted by hand.
+    restart: unless-stopped
     env_file: '.env'
     environment:
       # Core

@@ -4,6 +4,7 @@ import { atom } from 'nanostores';
 import type { Message } from 'ai';
 import { toast } from 'react-toastify';
 import { workbenchStore } from '~/lib/stores/workbench';
+import { UNWRAPPED_ARTIFACT_PREFIX } from '~/lib/runtime/message-parser';
 import { logStore } from '~/lib/stores/logs';
 import {
   getMessages,
@@ -43,6 +44,8 @@ export interface ChatHistoryItem {
   messages: Message[];
   timestamp: string;
   metadata?: IChatMetadata;
+  /** When the gallery picture of the app was taken (server listings only); absent when there is none. */
+  thumbnailAt?: string;
 }
 
 /**
@@ -154,6 +157,72 @@ async function restoreCodebaseSnapshot(id: string): Promise<boolean> {
   }
 }
 
+/** Set by the server on a reply it saved because the browser could not (saveReplyIfMissing). */
+const RECOVERED_MARK = 'server-recovered';
+
+const isRecovered = (m: Message) => Array.isArray(m.annotations) && m.annotations.includes(RECOVERED_MARK);
+
+/*
+ * Messages whose actions count as already applied when a chat is reopened. A server-recovered reply
+ * never ran in the browser, so the files snapshot predates it: leave it out so its file actions run.
+ */
+const replayedIds = (messages: Message[]) => messages.filter(m => !isRecovered(m)).map(m => m.id);
+
+// Drop the mark once the reply is in the browser, so the browser's next save stores it as a normal reply.
+const withoutRecoveredMark = (messages: Message[]) =>
+  messages.map(m => (isRecovered(m) ? { ...m, annotations: m.annotations!.filter(a => a !== RECOVERED_MARK) } : m));
+
+const contentLength = (m: Message | undefined) =>
+  typeof m?.content === 'string' ? m.content.length : JSON.stringify(m?.content ?? '').length;
+
+/**
+ * Returns the server's copy of a chat when it holds more than this browser's IndexedDB copy, which
+ * happens when the server kept a reply the browser never saved. Any failure keeps the local copy.
+ */
+async function preferNewerServerCopy(
+  database: IDBDatabase,
+  id: string,
+  projectId: string,
+  local: ChatHistoryItem
+): Promise<ChatHistoryItem> {
+  try {
+    const res = await fetch(`/api/chat/${id}?projectId=${encodeURIComponent(projectId)}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!res.ok) {
+      return local;
+    }
+
+    const { chat } = (await res.json()) as { chat?: any };
+    const remote: Message[] = Array.isArray(chat?.messages) ? chat.messages : [];
+    const remoteLast = remote[remote.length - 1];
+    const ahead =
+      remote.length > local.messages.length ||
+      (remote.length === local.messages.length &&
+        !!remoteLast &&
+        isRecovered(remoteLast) &&
+        contentLength(remoteLast) > contentLength(local.messages[local.messages.length - 1]));
+
+    if (!ahead) {
+      return local;
+    }
+
+    await setMessages(database, chat.id, remote, chat.url_id, chat.description, undefined, chat.metadata);
+
+    return {
+      ...local,
+      id: chat.id,
+      urlId: chat.url_id,
+      description: chat.description,
+      messages: remote,
+      metadata: chat.metadata,
+    };
+  } catch {
+    return local;
+  }
+}
+
 export const chatMetadata = atom<IChatMetadata | undefined>(undefined);
 
 const persistenceEnabled = !import.meta.env.VITE_DISABLE_PERSISTENCE;
@@ -228,7 +297,15 @@ export function useChatHistory() {
             workbenchStore.setRestoredFromSnapshot(false);
           }
 
-          const storedMessages = await getMessages(_db, mixedId);
+          let storedMessages = await getMessages(_db, mixedId);
+
+          /*
+           * The server may hold a reply this browser never saved (the tab slept or closed while the
+           * AI was writing; see saveReplyIfMissing). Prefer the server's copy when it is ahead.
+           */
+          if (storedMessages && storedMessages.messages.length > 0 && user?.id) {
+            storedMessages = await preferNewerServerCopy(_db, mixedId, activeProjectId, storedMessages);
+          }
 
           if (!activeRef.current) {
             return;
@@ -268,9 +345,9 @@ export function useChatHistory() {
              * nondeterministically). Arming here closes that window; the useEffect stays as a
              * safety net for subsequent message updates.
              */
-            workbenchStore.setReloadedMessages(filteredMessages.map((m: Message) => m.id));
+            workbenchStore.setReloadedMessages(replayedIds(filteredMessages));
 
-            setInitialMessages(filteredMessages);
+            setInitialMessages(withoutRecoveredMark(filteredMessages));
             setUrlId(storedMessages.urlId);
             description.set(storedMessages.description);
             chatId.set(storedMessages.id);
@@ -305,9 +382,9 @@ export function useChatHistory() {
                 }
 
                 // Day 9b fix — same synchronous guard arming as the IndexedDB path above.
-                workbenchStore.setReloadedMessages(filteredMessages.map((m: Message) => m.id));
+                workbenchStore.setReloadedMessages(replayedIds(filteredMessages));
 
-                setInitialMessages(filteredMessages);
+                setInitialMessages(withoutRecoveredMark(filteredMessages));
                 setUrlId(chat.url_id);
                 description.set(chat.description);
                 chatId.set(chat.id);
@@ -453,7 +530,11 @@ export function useChatHistory() {
       const artifactsById = workbenchStore.artifacts.get();
       const appArtifact = workbenchStore.artifactIdList
         .map(artifactId => artifactsById[artifactId])
-        .find(artifact => artifact?.title && artifact.id !== 'imported-files');
+        // Cards made for actions the AI wrote without a <boltArtifact> carry no real app name.
+        .find(
+          artifact =>
+            artifact?.title && artifact.id !== 'imported-files' && !artifact.id.startsWith(UNWRAPPED_ARTIFACT_PREFIX)
+        );
       const placeholderTitle = firstArtifact?.id === 'imported-files' ? firstArtifact.title : undefined;
       const currentDescription = description.get();
 

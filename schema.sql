@@ -150,10 +150,6 @@ BEGIN
     END IF;
 END $$;
 
--- The cap query sums a workspace's usage for the current period; without this it is a full scan of
--- token_usage on every prompt.
-CREATE INDEX IF NOT EXISTS idx_token_usage_company_created ON token_usage(company_id, created_at);
-
 -- Roles are owner / admin / editor / viewer.
 --
 -- 'admin' USED to mean what 'owner' means now, and a one-off UPDATE migrated those rows during the
@@ -195,17 +191,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     name TEXT PRIMARY KEY,
     applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE name = 'hash_single_use_tokens_v1') THEN
-        UPDATE users SET reset_token = NULL, reset_expires = NULL WHERE reset_token IS NOT NULL;
-        UPDATE company_invitations SET status = 'expired' WHERE status = 'pending';
-        UPDATE chat_invitations SET status = 'expired' WHERE status = 'pending';
-
-        INSERT INTO schema_migrations (name) VALUES ('hash_single_use_tokens_v1');
-    END IF;
-END $$;
 
 -- Email invitations to a workspace. Separate from company_invite_codes, which is a shareable
 -- link anyone can redeem; this names a specific address and is accepted only by someone signed in
@@ -358,6 +343,17 @@ CREATE TABLE IF NOT EXISTS chat_invitations (
     UNIQUE(chat_id, email),
     FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
     FOREIGN KEY (invited_by_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- A small picture of each project's app, shown on its tile in the project gallery. Taken in the
+-- builder by a helper inside the app (src/prompify-preview.ts in the templates), because the
+-- preview runs on another origin and cannot be photographed from Prompify's page. One per chat;
+-- a newer picture replaces the old one. JPEG, a few tens of KB.
+CREATE TABLE IF NOT EXISTS chat_thumbnails (
+    chat_id TEXT PRIMARY KEY,
+    image BYTEA NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
 );
 
 -- ============================================================
@@ -522,6 +518,11 @@ CREATE TABLE IF NOT EXISTS token_usage (
     FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+-- The workspace token-cap query (see companies.token_cap) sums a workspace's usage for the current
+-- period; without this it is a full scan of token_usage on every prompt. It must come after the
+-- CREATE TABLE above: on a fresh database the table does not exist yet earlier in this file.
+CREATE INDEX IF NOT EXISTS idx_token_usage_company_created ON token_usage(company_id, created_at);
 
 CREATE TABLE IF NOT EXISTS token_balances (
     id TEXT PRIMARY KEY,
@@ -774,3 +775,17 @@ CREATE TABLE IF NOT EXISTS app_deployments (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(chat_id, user_id, provider)
 );
+
+-- One-off migration for the token hashing described at schema_migrations above. It lives at the
+-- end of the file because it touches company_invitations and chat_invitations, which do not exist
+-- yet where schema_migrations is created when this runs on a fresh database.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE name = 'hash_single_use_tokens_v1') THEN
+        UPDATE users SET reset_token = NULL, reset_expires = NULL WHERE reset_token IS NOT NULL;
+        UPDATE company_invitations SET status = 'expired' WHERE status = 'pending';
+        UPDATE chat_invitations SET status = 'expired' WHERE status = 'pending';
+
+        INSERT INTO schema_migrations (name) VALUES ('hash_single_use_tokens_v1');
+    END IF;
+END $$;

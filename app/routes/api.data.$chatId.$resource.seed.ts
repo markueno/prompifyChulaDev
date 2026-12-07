@@ -20,6 +20,7 @@ import { getChatById } from '~/lib/database';
 import { getPostgresPool } from '~/lib/database-postgresql';
 import { getRegisteredTable, runAppQuery, type AppTableMeta } from '~/lib/data-provision.server';
 import { resolveDataApiPrincipal, tokenScopeAllows } from '~/lib/.server/data-auth';
+import { columnTypes, toColumnParam } from '~/lib/data-params';
 
 const MAX_SEED_ROWS = 200;
 const WEBCONTAINER_ORIGIN_RE = /^https:\/\/[a-z0-9-]+\.local-credentialless\.webcontainer-api\.io$/;
@@ -245,6 +246,7 @@ export async function action(args: ActionFunctionArgs) {
    */
   const valueGroups: string[] = [];
   const params: unknown[] = [];
+  const types = columnTypes(table.columns);
   let paramIdx = 1;
 
   for (const row of rows) {
@@ -253,7 +255,7 @@ export async function action(args: ActionFunctionArgs) {
     for (const col of colNames) {
       if (col in row) {
         group.push(`$${paramIdx}`);
-        params.push(row[col]);
+        params.push(toColumnParam(types.get(col), row[col]));
         paramIdx++;
       } else {
         group.push('DEFAULT');

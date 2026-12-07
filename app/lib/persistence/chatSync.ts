@@ -22,6 +22,7 @@ interface ServerChatRow {
   metadata?: IChatMetadata | null;
   updated_at?: string | null;
   created_at?: string | null;
+  thumbnail_at?: string | null;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -41,6 +42,7 @@ export function mapServerChat(row: ServerChatRow): ChatHistoryItem {
     // IndexedDB rejects an unparseable timestamp, and Postgres can hand back odd values.
     timestamp: Number.isNaN(Date.parse(timestamp)) ? new Date().toISOString() : new Date(timestamp).toISOString(),
     metadata: row.metadata ?? undefined,
+    thumbnailAt: row.thumbnail_at ?? undefined,
   };
 }
 

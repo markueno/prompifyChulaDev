@@ -23,8 +23,12 @@ export const WORK_DIR = `/home/${WORK_DIR_NAME}`;
 export const MODIFICATIONS_TAG_NAME = 'bolt_file_modifications';
 export const MODEL_REGEX = /^\[Model: (.*?)\]\n\n/;
 export const PROVIDER_REGEX = /\[Provider: (.*?)\]\n\n/;
-/** Default model for generation. Defined by the Deepseek provider (providers/deepseek.ts). */
-export const DEFAULT_MODEL = 'deepseek-v4-pro';
+/*
+ * Default model for generation. Defined by the Deepseek provider (providers/deepseek.ts).
+ * Flash since 2026-12-01: Pro took 20+ minutes per generation (about 6–7 tokens/s), long enough for
+ * the browser to put the builder tab to sleep mid-generation.
+ */
+export const DEFAULT_MODEL = 'deepseek-v4-flash';
 export const PROMPT_COOKIE_KEY = 'cachedPrompt';
 export const DISABLE_DYNAMIC_MODELS = 'DISABLE_DYNAMIC_MODELS';
 
@@ -132,6 +136,58 @@ export const STARTER_TEMPLATES: Template[] = [
     description: 'React starter template powered by Vite for fast development experience',
     githubRepo: 'thecodacus/bolt-vite-react-ts-template',
     tags: ['react', 'vite', 'frontend'],
+    icon: 'i-bolt:react',
+  },
+  {
+    name: 'prompify-helpdesk',
+    label: 'Helpdesk',
+    description:
+      'Support ticketing app: ticket queue, conversations, dashboard and custom ticket fields (Ticketfy design)',
+    githubRepo: 'prompifysup-hub/ticketing',
+    tags: ['react', 'vite', 'helpdesk', 'ticketing'],
+    icon: 'i-bolt:react',
+  },
+  {
+    name: 'prompify-appointments',
+    label: 'Appointments',
+    description:
+      'Scheduling app: day / week / month / year / agenda calendar, drag and drop, staff, online booking page (Big Calendar design)',
+    githubRepo: 'prompifysup-hub/appointments',
+    tags: ['react', 'vite', 'appointments', 'booking', 'calendar'],
+    icon: 'i-bolt:react',
+  },
+  {
+    name: 'prompify-crm',
+    label: 'CRM',
+    description:
+      'Sales CRM: leads overview with KPIs, contacts with notes and tasks, companies, drag-and-drop deal pipeline (Atomic CRM design)',
+    githubRepo: 'prompifysup-hub/crm',
+    tags: ['react', 'vite', 'crm', 'sales', 'leads'],
+    icon: 'i-bolt:react',
+  },
+  {
+    name: 'prompify-warehouse',
+    label: 'Warehouse',
+    description:
+      'Warehouse / inventory app: items, locations, stock movements, purchase orders, suppliers (shadcn-admin-kit design)',
+    githubRepo: 'prompifysup-hub/inventory',
+    tags: ['react', 'vite', 'inventory', 'warehouse', 'stock'],
+    icon: 'i-bolt:react',
+  },
+  {
+    name: 'prompify-projects',
+    label: 'Projects',
+    description: 'Project management: board with drag and drop, issues, backlog, sprints, roadmap, team',
+    githubRepo: 'prompifysup-hub/projects',
+    tags: ['react', 'vite', 'projects', 'kanban'],
+    icon: 'i-bolt:react',
+  },
+  {
+    name: 'prompify-landing',
+    label: 'Landing page',
+    description: 'Marketing landing page: hero, features, testimonials, pricing, FAQ, contact form (Tailark design)',
+    githubRepo: 'prompifysup-hub/landing',
+    tags: ['react', 'vite', 'landing', 'marketing'],
     icon: 'i-bolt:react',
   },
   {

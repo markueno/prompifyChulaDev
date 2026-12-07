@@ -19,7 +19,7 @@ import { BaseChat } from './BaseChat';
 import { BuildingOverlay } from '~/components/ui/BuildingOverlay';
 import { TrialEndedDialog } from '~/components/chat/TrialEndedDialog';
 import { TokensExhaustedDialog, type TokensExhaustedReason } from '~/components/chat/TokensExhaustedDialog';
-import { selectedVertical, templateForVertical } from '~/lib/stores/vertical';
+import { selectedVertical, templateForVertical, wizardChoices } from '~/lib/stores/vertical';
 import Cookies from 'js-cookie';
 import { debounce } from '~/utils/debounce';
 import { useSettings } from '~/lib/hooks/useSettings';
@@ -29,6 +29,7 @@ import { createSampler } from '~/utils/sampler';
 import { getTemplates, selectStarterTemplate } from '~/utils/selectStarterTemplate';
 import { logStore } from '~/lib/stores/logs';
 import { streamingState } from '~/lib/stores/streaming';
+import { noteUserMessage, startBuildChecks } from '~/lib/runtime/build-check';
 import { filesToArtifacts } from '~/utils/fileUtils';
 
 const toastAnimation = cssTransition({
@@ -566,6 +567,14 @@ export const ChatImpl = memo(
       setData,
     } = useChat({
       api: '/api/chat',
+
+      /*
+       * Re-render at most every 100 ms while a reply streams. Without this every streamed token
+       * re-rendered the whole chat (~50 ms each). DeepSeek Pro (~6 tokens/s) left time between
+       * tokens, but Flash sends ~170/s: a 20k-token reply the server finished in 2 minutes kept
+       * the tab frozen for 18 (`stall | page frozen for 1066.1s`) while it caught up.
+       */
+      experimental_throttle: 100,
       body: {
         apiKeys,
         files,
@@ -713,6 +722,11 @@ export const ChatImpl = memo(
      * Flight recorder (clientTrace.ts): one span per chat request, so a reply that never finishes
      * in the tab shows up in the server log as `chat-request` still running.
      */
+    // Build the app after every AI reply and report real errors back to it (build-check.ts).
+    useEffect(() => {
+      startBuildChecks();
+    }, []);
+
     useEffect(() => {
       startClientTrace();
 
@@ -796,6 +810,15 @@ export const ChatImpl = memo(
         // Don't fire while AI is already responding
         if (isLoadingRef.current) {
           return;
+        }
+
+        // The "Auto-fix" switch on the error card (ChatAlert.tsx) stores its state here.
+        try {
+          if (localStorage.getItem('prompify-auto-fix-errors') === 'false') {
+            return;
+          }
+        } catch {
+          // storage blocked — keep the default (on)
         }
 
         // Rate limit: reset counter if enough time has passed since last auto-fix
@@ -946,6 +969,9 @@ export const ChatImpl = memo(
         return;
       }
 
+      // A message the user sent themselves re-arms the build check's error reports.
+      noteUserMessage();
+
       await ensureChatId();
       await new Promise(r => setTimeout(r, 0));
 
@@ -1006,7 +1032,8 @@ export const ChatImpl = memo(
           }
 
           if (template !== 'blank') {
-            const temResp = await getTemplates(template, title).catch(e => {
+            // Wizard-picked templates also get the wizard's theme and audience applied on import.
+            const temResp = await getTemplates(template, title, mapped ? wizardChoices.get() : null).catch(e => {
               if (e.message.includes('rate limit')) {
                 toast.warning('Rate limit exceeded. Skipping starter template\n Continuing with blank template');
               } else {

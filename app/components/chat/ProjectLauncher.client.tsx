@@ -561,6 +561,7 @@ function ProjectCard({
   const icon = useMemo(() => iconFor(project.description ?? project.id), [project.description, project.id]);
   const href = buildProjectChatPath(DEFAULT_PROJECT_ID, project.urlId ?? project.id);
   const isTiles = layout === 'tiles';
+  const [thumbnailFailed, setThumbnailFailed] = useState(false);
 
   return (
     <div
@@ -591,9 +592,28 @@ function ProjectCard({
       >
         {isTiles ? (
           <>
-            <div className="flex flex-1 items-center justify-center">
-              <span className={classNames(icon, 'text-2xl text-white/70')} />
-            </div>
+            {/*
+             * A picture of the app when one has been taken (see api.chats.$id.thumbnail), so a
+             * project is recognised by how it looks rather than by its name alone. Top-anchored:
+             * the header and navigation are what make an app recognisable. The icon remains for
+             * projects with no picture yet, or one that fails to load.
+             */}
+            {project.thumbnailAt && !thumbnailFailed ? (
+              <div className="mb-2 min-h-0 flex-1 overflow-hidden rounded-md border border-white/10 bg-white">
+                <img
+                  src={`/api/chats/${encodeURIComponent(project.id)}/thumbnail?v=${encodeURIComponent(project.thumbnailAt)}`}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  onError={() => setThumbnailFailed(true)}
+                  className="h-full w-full object-cover object-left-top"
+                />
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center">
+                <span className={classNames(icon, 'text-2xl text-white/70')} />
+              </div>
+            )}
             {!renaming && (
               // Room at the right for the menu button, so a long name does not run under it.
               <span className="line-clamp-2 pr-7 text-sm font-medium leading-snug">{project.description}</span>

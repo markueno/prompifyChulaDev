@@ -26,6 +26,7 @@ import {
   logoutUserPostgres,
   getActiveSessionCountPostgres,
   saveChatPostgres,
+  saveReplyIfMissingPostgres,
   getChatsByUserPostgres,
   getChatByIdPostgres,
   deleteChatPostgres,
@@ -622,6 +623,15 @@ export async function saveChat(
     console.error('Error saving chat:', error);
     return null;
   }
+}
+
+/** Keeps the AI's reply on the server when the browser could not save it (see saveReplyIfMissingPostgres). */
+export async function saveReplyIfMissing(chatId: string, userId: string, promptMessageId: string, reply: string) {
+  if (DATABASE_TYPE !== 'postgresql') {
+    return 'kept' as const;
+  }
+
+  return saveReplyIfMissingPostgres(chatId, userId, promptMessageId, reply);
 }
 
 export async function getChatsByUser(userId: string, isModerator?: boolean, companyId?: string) {

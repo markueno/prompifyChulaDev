@@ -51,8 +51,20 @@ const PG_TYPES: Record<string, string> = {
 interface ColumnInput {
   name: string;
   type: string;
-  nullable: boolean;
+  /*
+   * Only an explicit `false` makes a column NOT NULL. The AI's data actions mark required columns
+   * `"nullable": false` and simply leave the key out for optional ones (the prompt's examples only
+   * ever show `false`). Treating a missing key as NOT NULL made sprints.start_date, issues.sprint_id,
+   * issues.epic_name … required, every sample row that left them empty was rejected, and the
+   * auto-fix could not recover because the tables already existed with those constraints.
+   */
+  nullable?: boolean;
   defaultValue?: string;
+}
+
+/** NOT NULL only when the caller explicitly said `nullable: false`. */
+function isRequired(col: ColumnInput): boolean {
+  return col.nullable === false;
 }
 
 function validateIdentifier(name: string, label: string): string | null {
@@ -66,7 +78,7 @@ function validateIdentifier(name: string, label: string): string | null {
 function buildCreateTableSQL(tableName: string, columns: ColumnInput[]): string {
   const userColDefs = columns.map(col => {
     const pgType = PG_TYPES[col.type] || 'text';
-    const nullable = col.nullable ? '' : ' NOT NULL';
+    const nullable = isRequired(col) ? ' NOT NULL' : '';
     const safeDefault = col.defaultValue ? formatDefaultValue(pgType, col.defaultValue) : null;
     const def = safeDefault ? ` DEFAULT ${safeDefault}` : '';
 
@@ -642,7 +654,7 @@ async function handleAlter(request: Request, chat: ChatRecord) {
      * Postgres rejects ADD COLUMN ... NOT NULL on a table that already has rows unless a default
      * is supplied. Say so up front rather than surfacing a raw PG error.
      */
-    if (!col.nullable && !col.defaultValue) {
+    if (isRequired(col) && !col.defaultValue) {
       return json(
         { error: `Column "${col.name}" is required, so it needs a default value to be added to an existing table` },
         { status: 400 }
@@ -673,7 +685,7 @@ async function handleAlter(request: Request, chat: ChatRecord) {
   const clauses = [
     ...addColumns.map(col => {
       const pgType = PG_TYPES[col.type];
-      const nullable = col.nullable ? '' : ' NOT NULL';
+      const nullable = isRequired(col) ? ' NOT NULL' : '';
       const safeDefault = col.defaultValue ? formatDefaultValue(pgType, col.defaultValue) : null;
       const def = safeDefault ? ` DEFAULT ${safeDefault}` : '';
 

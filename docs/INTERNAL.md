@@ -8,7 +8,8 @@ are indexed at the bottom.
 **This file is tracked in git. Never put a secret value in it** — only variable names. Live values
 belong in `.env` on the machine that needs them.
 
-Last verified against the code: 2026-10-26.
+Last verified against the code: 2026-10-26. Sections 5 (TLS), 12, 14 and 15 updated 2026-11-17.
+Sections 8, 9 and 15 (new "Builder reliability" subsection) updated 2026-12-03.
 
 ---
 
@@ -353,15 +354,14 @@ Data is untouched — the volume is never removed. Restore from a dump only if d
 Let's Encrypt via the certbot container, webroot challenge. Current cert was issued 2026-10-18 and
 expires **2027-01-16**.
 
-**Known gap (OPS-1).** The certbot renew loop has no `--deploy-hook`, and nginx caches
-certificates in memory for the life of the process. Renewal writes a new cert to disk but nothing
-signals nginx, so the renewed cert is not served until something reloads it.
-`scripts/renew-certbot.sh` renews *and* reloads correctly, but it is manual and unscheduled —
-`scripts/setup-cron.sh` only schedules `daily-sync.js`.
+**OPS-1 — fixed, not yet proven.** nginx caches certificates in memory, and certbot renews without
+a `--deploy-hook`, so a renewed cert used to stay unserved until something reloaded nginx. Since
+commit `19de558` (deployed to the VM 2026-11-13) the nginx service in `docker-compose.prod.yaml`
+reloads itself every 6 hours.
 
-Renewal is due around 2026-12-17. The hard failure date, if nothing reloads nginx before then, is
-**2027-01-16**. Any nginx restart in between silently masks the problem for another 90 days — which
-is why it has not bitten yet, and why "the dates match today" is not evidence that it is fixed.
+Still to confirm: renewal is due around **2026-12-17**. After that date, run the check below; the
+served `notAfter` must match the one on disk. If they differ, the reload loop is not running and the
+site hard-fails on **2027-01-16**. "The dates match today" before the renewal proves nothing.
 
 Check what is served versus what is on disk:
 
@@ -546,7 +546,9 @@ Two concerns share one Postgres instance: **platform data** (users, chats, proje
 
 ### Platform tables
 
-All 31 tables defined in `schema.sql`:
+All 32 tables defined in `schema.sql` (`chat_thumbnails` added 2026-12-03, local only so far —
+it is also created lazily by `ensureThumbnailTable()` because `schema.sql` can stop partway on prod,
+see section 6):
 
 | Area | Tables |
 |---|---|
@@ -554,7 +556,7 @@ All 31 tables defined in `schema.sql`:
 | Projects & chats | `projects`, `project_members`, `chats`, `chat_members`, `chat_invitations`, `prompts` |
 | Companies | `companies`, `company_members`, `company_invitations`, `company_invite_codes`, `audit_logs` |
 | Billing | `subscriptions`, `subscription_tiers`, `payments`, `token_usage`, `token_balances`, `token_consumption_allocations` |
-| Persistence | `codebase_versions`, `codebase_blobs` |
+| Persistence | `codebase_versions`, `codebase_blobs`, `chat_thumbnails` |
 | Runtime data | `app_tables`, `workspace_brand_context` |
 | Deployment | `app_deployments` |
 | Marketplace | `koogallery_instances`, `koogallery_logs` |
@@ -638,7 +640,8 @@ constraints and FK-aware seeding are deferred — see section 15.
 
 ### Chats, sharing, companies
 `chats` · `chats.$id.members` · `chats.$id.invite` · `chats.$id.invitations` ·
-`chats.$id.prompts` · `invitations` · `invitations.$id.accept` · `companies` ·
+`chats.$id.prompts` · `chats.$id.thumbnail` (GET: any project role; POST: `canBuildInProject`,
+JPEG data URL ≤ 400 KB, magic bytes checked) · `invitations` · `invitations.$id.accept` · `companies` ·
 `companies.$id.members` · `companies.$id.invite` · `companies.$id.invite-code` ·
 `companies.$id.leave` · `companies.join`
 
@@ -941,12 +944,10 @@ product value, and it is one superadmin credential away from being an RCE.
 | ID | Finding | Severity |
 |---|---|---|
 | DB-1 | `createPostgresTables()` aborts partway on prod; two paths need lazy ensure-functions to compensate. Every new column carries a silent "does not exist" risk | **High** |
-| CI-1 | Shell injection in `.github/workflows/update-stable.yml` — `${{ github.event.head_commit.message }}` interpolated into bash with `contents: write` | High |
 | CI-2 | Unpinned `pip install mkdocs-material` in `docs.yaml` with `contents: write` | High |
 | CI-3 | CI uses EOL Node 20 in `update-stable.yml` | High |
 | CI-4 | Actions pinned to mutable tags. `semantic-pr.yaml` pins a full SHA and is the pattern to copy | Medium |
-| OPS-1 | Certbot renews but nothing reloads nginx. Deadline 2027-01-16 | High |
-| SEC-0 | `api.update.ts` — superadmin-only RCE by design; delete it | Medium |
+| OPS-1 | Fixed in `19de558` (6-hourly nginx reload), but unproven until the ~2026-12-17 renewal is seen being served. Deadline 2027-01-16 | Verify |
 | SEC-1 | `scripts/daily-sync.js` sets `ssl: { rejectUnauthorized: false }` on both Postgres pools, nightly, over `users` and `user_sessions` | Medium |
 | SEC-2 | `app/lib/fetch.ts` sets `rejectUnauthorized: false` — gated to `import.meta.env.DEV` and imported nowhere. Dead code, but delete it | Low |
 | SEC-3 | Wildcard `Access-Control-Allow-Origin: *` on `location /` and in `api.git-proxy` | Medium |
@@ -960,6 +961,17 @@ product value, and it is one superadmin credential away from being an RCE.
 
 ### Closed since the last audit
 
+- **Server API key sent to a user-supplied base URL** — closed 2026-11-16 in `7f8c38a`, deployed.
+  `getProviderBaseUrlAndKey` (`base-provider.ts`) used a `baseUrl` from the client's provider
+  settings together with the *server's* key, so any user could point a provider at their own host
+  and receive the key. The client base URL is now ignored unless `ALLOW_CLIENT_PROVIDER_BASE_URL=true`.
+  Found during the November 2026 DashScope key-leak review: the leaked key was shared by several
+  products and had been revoked; token usage showed nothing unusual from Prompify, so it is likely
+  not the source but cannot be ruled out. Use one key per product from now on.
+- **SEC-0 `api.update.ts`** — deleted in `19de558` (2026-11-13), together with
+  `scripts/rotate-jwt-secret.js`, which hardcoded a JWT secret (the secret was rotated on the VM;
+  the old value remains in history).
+- **CI-1** — `update-stable.yml` passes the commit message via `env:` since `19de558`.
 - **Node2Shell** — prod runs v22.23.4, verified by `docker exec prompify-app node --version`.
 - **The committed TLS private key** — removed from the index and from disk on 2026-10-26. The live
   certificate uses a different key, confirmed by comparing public-key fingerprints against what the
@@ -1068,9 +1080,9 @@ its own tenant's data; isolation is between tenants, not between an app and its 
 
 A move is expected. Things that travel badly:
 
-- **Fix OPS-1 in `docker-compose.prod.yaml` before migrating, not after.** The compose file is what
-  gets deployed to the new host, so an unfixed cert-reload gap is rebuilt there with a fresh 90-day
-  clock and nobody watching it.
+- **The OPS-1 reload loop travels with `docker-compose.prod.yaml`** (fixed in `19de558`). On the
+  new host, confirm after its first renewal (about 60 days after issuing) that the served cert
+  matches the one on disk — see section 5.
 - **Issue fresh certificates on the new host.** Do not copy `ssl_prompifycom/` across — that is the
   directory whose private key was public in git. It now holds only a `.gitkeep`, which exists
   solely because compose bind-mounts the path.
@@ -1145,25 +1157,31 @@ cost and attack surface for zero benefit. Removing it means dropping the service
    `project_id` FK migration tolerant. Until this is fixed, every schema change risks a silent
    "column/relation does not exist" in production and the ensure-function workaround keeps growing.
    See section 6.
-2. **OPS-1 — certbot reload gap.** The only item with a hard date (**2027-01-16**). Either schedule
-   `scripts/renew-certbot.sh` from host cron, or give the nginx service a self-reload loop:
-   ```yaml
-   command: /bin/sh -c "while :; do sleep 6h & wait $${!}; nginx -s reload; done & nginx -g 'daemon off;'"
-   ```
-   Avoid a certbot `--deploy-hook` that needs `/var/run/docker.sock` — that is root-equivalent on
-   the host and trades a cert-freshness bug for a container-escape primitive. Fix it in compose
-   even if the operational work waits for the new server.
-3. **CI-1 and CI-2.** Both small, both on paths matching incidents that actually happened in
-   October 2026. Pass the commit message via `env:` instead of interpolating it; pin
-   `mkdocs-material`.
+2. **OPS-1 — verify after ~2026-12-17.** The 6-hourly nginx reload is deployed (`19de558`); after
+   the next renewal confirm the served cert matches the one on disk (section 5). Hard date
+   **2027-01-16**. Do not switch to a certbot `--deploy-hook` that needs `/var/run/docker.sock` —
+   that is root-equivalent on the host.
+3. **CI-2.** Pin `mkdocs-material` in `docs.yaml` (it runs with `contents: write`).
 4. **CI-3.** Bump CI off EOL Node 20.
-5. **SEC-0.** Delete `api.update.ts`.
-6. **SEC-1.** Give `daily-sync.js` a real CA instead of disabling verification.
-7. **An external certificate-expiry alert**, and one backup restore drill.
-8. **SEC-6.** Purge git history. Blocking only on making the repo public.
+5. **SEC-1.** Give `daily-sync.js` a real CA instead of disabling verification.
+6. **An external certificate-expiry alert**, and one backup restore drill.
+7. **SEC-6.** Purge git history. Blocking only on making the repo public.
 
 ### Product backlog
 
+- **Stuck generation (paused by the user, 2026-11-16).** Some generations stall in the builder tab
+  even though the server log shows the full model reply was delivered, so the stall is client-side.
+  Diagnostics are deployed (`8b1e807`): `app/lib/diagnostics/clientTrace.ts` reports chat request
+  spans, shell commands, action spans, autofix / preview recovery, stalls over 3 s, a 30 s
+  "still running" heartbeat and window errors to `POST /api/client-trace`, which logs
+  `client-trace` lines. On the next stuck run, read them with
+  `sudo docker logs --since 30m -t prompify-app 2>&1 | grep -E 'client-trace|Sending llm call|Aborting' | tail -80`.
+  The "3-minute timeout" theory did not hold (the stuck reply took about 2 minutes).
+  **Update 2026-12-03:** two causes found, see "Builder reliability" below. (1) The browser tab
+  freezes while it is not visible (`stall | page frozen for 192.8s`, heartbeats stop; afterwards
+  the dev server dies with exit 130) — mitigated by the server now saving the reply itself; not
+  fixed. (2) Many "nothing happened" replies were the model writing `<boltAction id title>`
+  wrappers instead of `<boltArtifact>`, which the parser showed as text and never ran — fixed.
 - **W3** — share personal into company (per-table copy). `LinkExistingTableModal` exists but only
   links within the user's own chats, not into a company workspace.
 - **W4** — data-overview page: a cross-project, cross-workspace browser with workspace and category
@@ -1182,6 +1200,131 @@ cost and attack surface for zero benefit. Removing it means dropping the service
   data-type mismatch in AI-generated sample rows, or the table was never properly created.
 - **Phase Neon** (long-term, optional) — implement a `NeonBackend` behind `runAppQueryInSchema` if
   scale demands it.
+
+### Builder reliability (2026-12-01 → 2026-12-03)
+
+Came out of the user's local template tests: a generation "crashed" mid-demo, and an existing app
+(chat `45487f5f-…`, "Team Attendance & Meeting Scheduler", Appointments template) got a dashboard
+request that broke the build and later produced nothing. **Everything below is local and
+uncommitted** — it ships with the next Prompify deploy (explicit paths only; the index holds the
+user's own staged work).
+
+#### Root causes found
+
+1. **The AI saw at most 5 files.** The `select-context` pre-pass picked ≤ 5 files (and dropped
+   files already in context). The AI then "checked" other files by rewriting them from memory
+   (actions titled "Read App.tsx…" that are file writes), breaking exports used elsewhere —
+   e.g. `"BADGE_VARIANT" is not exported by "src/config/app.ts"` plus ~15 tsc errors.
+2. **The AI cannot see shell output** but ran `cat`, `grep`, `npm run build` and then claimed the
+   build passed. Every shell action also Ctrl+C's the terminal, i.e. kills the dev server.
+3. **The dev server is lenient**: type errors and broken imports in unused files never show in the
+   preview, so a broken change looked like "nothing happened" and would only fail at deploy.
+4. **Malformed actions.** DeepSeek often writes `<boltAction id=".." title="..">` as the wrapper
+   (sometimes forgetting to close it) instead of `<boltArtifact>`. `message-parser.ts` only knew
+   `<boltArtifact>`, so those actions were rendered as text and never ran. In the test chat this
+   explains "I cannot find the dashboard" (reply 8 never ran) and why both auto-fix attempts failed
+   (their `rm` / file rewrite never ran).
+5. **Tab freeze.** The builder tab stops running while hidden (Firefox; the user had switched
+   windows): `stall | page frozen for 192.8s`, no heartbeats, then the dev server exits 130 and the
+   browser never saved the reply.
+6. **DeepSeek V4 Pro is slow** (~6–7 tok/s, 20+ min runs), which made 5 far more likely.
+
+#### What was built
+
+| Change | Where |
+|---|---|
+| Default model → `deepseek-v4-flash` (~15k tokens in 8 min) | `app/utils/constants.ts` |
+| Server saves the reply at finish if the browser did not (`saveReplyIfMissing`, row-locked; appends a `server-recovered` message or replaces a shorter partial); the client prefers the server copy when it is ahead and replays its file actions | `database-postgresql.ts`, `database.ts`, `routes/api.chat.ts`, `persistence/useChatHistory.ts` |
+| Whole project as AI context when it fits `CODE_CONTEXT_BUDGET_CHARS = 200_000` (~50k tokens; excludes images, fonts, `.md`, `.bolt/`); over budget → pre-pass picks first, then the rest smallest-first until full. Helpdesk 92k, Appointments 183k, Landing 68k, Warehouse 98k fit; Projects 316k and CRM 488k use picks + fill | `.server/llm/select-context.ts` (+ spec) |
+| Prompt lists the files the AI was **not** given ("do not rewrite them from memory"); context buffer labelled as current on-disk content | `.server/llm/stream-text.ts` |
+| Editing rules: writing a file replaces it; only rewrite files shown in the context buffer, starting from that content; keep exports / props or update every user; never claim a build passed; never run build / tsc; every `<boltAction>` has a `type` and sits inside a `<boltArtifact>` | `common/prompts/prompts.ts` |
+| Look-around and check commands (`cat`, `grep`, `ls`, `curl`, `npm run build`, `tsc`, …) are skipped instead of run; anything that writes (`>`), installs or deletes still runs | `runtime/shell-commands.ts` (+ spec), `runtime/action-runner.ts` |
+| **Build check** after every reply: waits for the action queue (`workbenchStore.whenActionsIdle()`), derives steps from `scripts.build` (`tsc … --noEmit`, `vite build` into `node_modules/.cache/prompify-build-check`), runs them in a separate process (preview keeps running), and on failure enqueues an alert "The app does not build" that the existing auto-fix sends to the AI. Max 2 reports in a row; reset by a passing build or a user message; timeouts (180 s) are not reported | `runtime/build-check.ts` (+ spec), `Chat.client.tsx` |
+| Parser accepts `<boltAction id title>` wrappers, bare `<boltAction type>` outside an artifact, and stray / unclosed wrappers; one card per message. Such artifacts get the id prefix `unwrapped:`, and the workbench does **not** run them for reloaded (historical) messages — old replies that never ran must not suddenly `rm` files or seed tables when a chat is reopened | `runtime/message-parser.ts` (+ 5 tests), `stores/workbench.ts` |
+| Gallery thumbnails: the home-page tile view shows a picture of the app. A helper inside each app (`src/prompify-preview.ts`, html-to-image from jsDelivr) answers `prompify:capture` with a JPEG via postMessage (the preview is cross-origin, and the WebContainer API has no script injection); the builder asks 6 s after a load and 10 s after a reply, POSTs it, and the tile falls back to the icon | `lib/previewThumbnail.ts`, `lib/thumbnail-helper.ts`, `workbench/Preview.tsx`, `routes/api.chats.$id.thumbnail.ts`, `ProjectLauncher.client.tsx`, `chatSync.ts`, `schema.sql`; prompt tells the AI to add the helper to apps that lack it; templates committed by us and pushed by the user (helpdesk 551ca4b, appointments c3257c0, landing 792eb54, inventory 408acb5f, crm 73f176a, projects cd477fb) |
+
+Verified: 255 `app/lib` tests pass, `tsc --noEmit` clean, eslint clean, local image rebuilt and
+healthy; the build check reproduces the exact BADGE_VARIANT failure; the real replies of the test
+chat replayed through the new parser yield every action with no tag leaking into the text. The
+first real run (2026-12-03) showed the build check catching a real error and auto-fix stopping
+after 2 attempts as designed — the fixes failed only because of cause 4, fixed afterwards.
+
+#### Follow-ups the same day (after the first real Flash generation, a CRM app)
+
+- **18-minute "slow" generation was the browser, not the AI.** The server finished the 20k-token
+  reply in ~2 minutes; the visible tab then showed `stall | page frozen for 1066.1s`. `useChat` had
+  no throttle, so every streamed token re-rendered the whole chat (~50 ms). Pro (~6 tok/s) left time
+  between tokens; Flash (~170 tok/s) built a backlog the page worked through without yielding.
+  Fix: `experimental_throttle: 100` in `useChat` (`Chat.client.tsx`). Measured with a headless-Edge
+  replay of the real reply (`%TEMP%/claude-browser/replay-speed.cjs`, all writes faked):
+  **before 1070.8 s shown / 1063.2 s longest freeze; after 4.2 s / 2.9 s.**
+- **Project named "Changes".** The wizard prompt (a user message) contains the literal text
+  `<boltAction type="data">`, which the lenient parser treated as an action. Lenient parsing is now
+  only applied to assistant messages (`parse(id, text, fromAssistant)`), and project naming ignores
+  `unwrapped:` artifacts. The already-created project keeps the name until renamed.
+- **Cost note (not yet investigated):** that CRM chat sent ~141k prompt tokens per message, well
+  above the ~50–60k the 200k-char code context accounts for. Suspect the template import message
+  (the full template source, ~500k chars) in the history; check whether `simplifyBoltActions`
+  actually strips it before the model call.
+
+#### Open points
+
+- **Not yet verified in a real generation:** a full dashboard run with the build check + auto-fix
+  actually repairing the build; thumbnail capture inside a real WebContainer preview (jsDelivr load);
+  the server reply rescue after a frozen / closed tab.
+- **Next test (the user):** Ctrl+F5 → TeamSync chat → History → restore **version 2** → ask for the
+  dashboard again, keeping the tab visible. Then the remaining template scenarios: Landing (rerun),
+  Helpdesk, Appointments, CRM.
+- **Tab freeze: largely explained** by the per-token re-render (fixed with `experimental_throttle`,
+  see above) — freezes in a visible tab should be gone; re-check. A tab that is genuinely hidden can
+  still be paused by the browser; the server-side reply save covers that case.
+- **Token cost per prompt went up**: 74–83k prompt tokens per message on the Appointments-based
+  chat (from the `usage` annotations), versus a 5-file context before. Watch costs; option 2 (repo map: file list + exports instead of full content
+  for the over-budget part) was **deferred by the user** ("no need for 2 yet").
+- **Projects and CRM exceed the budget**: the AI sees picks + fill, not the whole app; watch for
+  edits to unseen files there.
+- **Helpdesk portal privacy is only partly solved** (see 2026-12-04 below): the status page no
+  longer loads every ticket, but the app's data token is public in `/env-config.js`, so anyone
+  determined can still list the tables through the proxy. Real privacy needs CAP-1 (end-user
+  identity / row rules).
+
+#### Done 2026-12-04 (the four small open items; local, uncommitted in Prompify)
+
+- **Token cost explained and reduced.** The 141k "prompt tokens" on the first CRM message is the
+  sum of three calls (chat summary ~12k, file picker ~15k, main reply ~85–100k: system prompt ~9k,
+  file list ~6k, code context ~60k, unseen-file list ~5k, the 25k-char wizard prompt ~7k). The
+  history is not the cause (summary and main call strip it). Fixes in `select-context.ts`: the
+  picker gets the previous context's file **names** instead of their full content (saves up to
+  ~50k tokens per message on Projects / CRM after the first message), and context files are sent
+  in path order so DeepSeek's prompt cache can bill the unchanged leading part cheaply.
+  `api.chat.ts` now logs `reply usage: … cache {…}` per message — check the real cache-hit share
+  after a few generations.
+- **Data proxy list filters**: `GET …/:resource?col=value` (exact) and `?col.ieq=value`
+  (case-insensitive), registered columns only, bound parameters (`buildEqualityFilters` in
+  `app/lib/data-params.ts`, + spec). Unknown plain parameters are still ignored so existing apps do
+  not break; an unknown `.ieq` column is a 400. Verified against Postgres on a real app table.
+  The system prompt tells the AI to filter on the server for public pages.
+- **Helpdesk `/support/status`** asks for the tickets of the email typed in and that ticket's
+  messages only (`db.find` in `src/lib/data.ts`; rows re-checked client-side for older servers).
+  43-check flow test passes (run with AUDIENCE='both'). Template commit 21a23e1 (user pushes).
+- **Read-only template files are enforced.** The import writes the template's `.bolt/ignore` into
+  the project; the workbench refuses an AI write that would overwrite a listed file (creation is
+  allowed, hand edits in the editor too; trace `read-only`), and every message's system prompt
+  lists them (`app/lib/read-only-files.ts`, + spec). Replaying the test chats: only the AI's
+  from-memory rewrite of `src/lib/prompify.ts` would have been blocked. Only projects created after
+  this change have the list.
+- **Blank preview detection.** After a build passes, the builder asks the in-app helper whether
+  the page shows anything (text, or an image / svg / canvas over 40 px). A blank page is reported
+  to auto-fix as "The app shows a blank page" with the page's recent errors (max 2 per user
+  message) and is never stored as the tile picture. Crashes were already caught by the existing
+  preview error bridge. Helper updated in `thumbnail-helper.ts` and all six templates (helpdesk
+  21a23e1, appointments e9584af, landing 9f6e15d, inventory 3bcf1d99, crm fff9bd6, projects
+  6c7a78f — user pushes); tested in a real browser (blank + error, hidden, text, icon-only).
+  Apps without the new helper simply get no blank check.
+- The AI still emits many `cat` / `grep` "inspection" commands despite the rules — harmless now
+  (skipped) but wasted tokens.
+- `chat_thumbnails` must exist on prod — the lazy ensure covers it, and the project list falls back
+  to `NULL AS thumbnail_at` so projects never disappear if it fails.
 
 ### GitHub integration — move from PAT to a GitHub App
 
@@ -1232,43 +1375,677 @@ cross-site redirect that weakens `SameSite=Strict`.
 
 ### Vertical / template upgrade
 
-**Status:** brief agreed, not started. Two layers shape output and must not be confused:
+#### Status at a glance (updated 2026-11-27, end of day)
 
-1. **Framework starter templates** — `STARTER_TEMPLATES` in `app/utils/constants.ts`. Eleven
-   generic starters pointing at third-party repos; an LLM in `selectStarterTemplate.ts` picks one by
-   matching the prompt to each description and tags.
-2. **Vertical archetypes** — `ARCHETYPE_NOTES` in `PromptingMultipleChoice.tsx:306`. Six verticals
-   (crm, inventory, hr, appointment, knowledge, landing) as *text* notes injected into the prompt as
-   override-able guidance. There is no per-vertical GitHub template.
+**All six templates have finished the deep dive (steps 1–4), are pushed to GitHub, and are wired into
+the local wizard.** The next step is the user testing real generations locally.
 
-**Part 1 (low-risk, do first):** expand each vertical's notes with concrete structure, feature and
-UX patterns from a chosen open-source reference app. Keep the rule that the user's description
-overrides the archetype. Describe patterns, not products — no brand names in generated output.
-Optionally add a design reference under `app/lib/design-md/`.
+Deep-dive progress (the 4 steps: breakdown + strip → SPEC.md → placeholders / theme → wizard files;
+details per template further down):
 
-**Part 2 (blocked — read before attempting):**
+| Template | Folder → GitHub repo | Steps done | Click-through test | On GitHub (HEAD, checked 2026-11-27) | Local wizard choice → template |
+|---|---|---|---|---|---|
+| Helpdesk | `helpdesk-v2` → prompifysup-hub/ticketing | 1–4 + colour balance | `.bolt/test/flow-full.cjs` 43 checks | yes, all pushed (8a4bbc1) | Helpdesk → `prompify-helpdesk` |
+| Appointments | `appointments-v2` → prompifysup-hub/appointments | 1–4 + colour balance | 30 checks | yes, all pushed (e7ec2dd) | Appointment App → `prompify-appointments` |
+| Projects | `projects-v2` → prompifysup-hub/projects | 1–4 + FEATURES switches + colour balance | 43 checks | yes, all pushed (8bec500) | Project Management → `prompify-projects` |
+| Landing | `landing-v2` → prompifysup-hub/landing | 1–4 | 18 checks | yes, all pushed (d0d74cb) | Landing Page → `prompify-landing` |
+| Warehouse | `inventory-v2` → prompifysup-hub/inventory | 1–4 | 31 checks | yes, all pushed (0256373) | Warehouse / Inventory → `prompify-warehouse` |
+| CRM | `crm-v2` → prompifysup-hub/crm | 1–4 | 21 checks | yes, all pushed (209bd85) | CRM / Sales → `prompify-crm` |
+| (package) | `admin-kit` → prompifysup-hub/admin-kit, tag v1.0.0 | — | — | pushed + tagged (52b4fde); README edit committed locally (73b3864), push pending | used by Warehouse |
+| (package) | `crm-kit` → prompifysup-hub/crm-kit, tag v1.0.0 | — | — | pushed + tagged (04ea16d) | used by CRM |
 
-- **The system prompt hardcodes Vite.** `prompts.ts:26-29`, `:219`, `:266` require a
-  `vite.config.ts` with `server.host=true, port=5173` and `vite` in devDependencies. That is why
-  `selectStarterTemplate.ts:64` filters out any template whose name contains `shadcn` — the one
-  Next.js entry, which has no vite config and serves on 3000, making the WebContainer preview
-  binding unreliable. Most candidate reference apps are Next.js. Either fork them to Vite, or rework
-  the prompt's framework assumptions first. The filter only affects auto-selection;
-  `StarterTemplates.tsx` still renders the unfiltered list for manual picks.
-- **The chosen vertical never leaves the wizard.** `app_type` is local `useState` and the component
-  unmounts when chat starts. It is written to no store, cookie, DB or message annotation — only the
-  archetype prose survives, baked into the first user message. Nothing downstream can map a vertical
-  to a template. The `syncWorkspaceContext` / `readCachedContext` pair in that file is the pattern to
-  copy if the id must outlive the wizard.
-- `selectStarterTemplate` is called with the message **truncated to 500 characters**
-  (`Chat.client.tsx:898`), so enriched archetype notes never reach the selector anyway.
+What every finished template now has: no third-party branding or real people; one config for content
+/ wording / domain lists; `src/theme.css` in Prompify's variable names (incl. `--secondary`,
+`--accent`, `--accent-strong` and the look tokens) so the palette + style apply on import;
+`src/prompify-settings.ts` (THEME_MODE, and AUDIENCE where the template has one); `.bolt/SPEC.md`;
+`.bolt/wizard/{README, description, colours, style, audience}.md`; a narrowed `.bolt/ignore`
+(shared buttons / inputs / cards editable so the style answer can act; logic files read-only);
+`.bolt/test/flow-full.cjs` against demo data. Packages install inside the WebContainer only from the
+npm registry or `https://codeload.github.com/<org>/<repo>/tar.gz/refs/tags/vX` (jsDelivr /
+raw.githubusercontent fail) — never vendor kit code into a template (every template file goes into the chat).
 
-If a real vertical base is ever cloned: fork each reference repo into Prompify's own org (for the
-MIT notice, to strip the bundled backend, and to avoid third-party breakage), remove the external
-backend, wire data to the runtime data layer, drop native deps, and confirm it boots in a
-WebContainer. Never register a template that does not preview. Keep MIT notices; avoid
-AGPL/GPL/unlicensed sources. Reference apps per vertical are tabulated in
-`archive/NEXT-STEPS.md` section 3.
+**2026-11-27 in short:** Warehouse steps 1–4 (admin-kit rebuilt + tagged; stock rules: not below zero,
+opening stock as a movement, final PO statuses, delete guards); CRM steps 1–4 (crm-kit rebuilt + tagged;
+Faker demo → `demoData.ts`, attachments / Gravatar / favicon lookups / branding removed; delete cascades,
+company in-use guard, activity-log id 0 bug, demo ids from 1; theme with brand-secondary header and accent
+tabs / trend lines; lead statuses in config; leads wording in `crm.leads`; 140 unused messages removed;
+wizard files); user pushed every repo; wizard wired to all six (HR / Knowledge Hub removed); local Docker
+image rebuilt and healthy. Details in the Warehouse / CRM records below.
+
+Prompify-side changes made for this work (all **local, uncommitted** — the user deploys later):
+`app/lib/template-theme.ts` (+ spec, 21 tests: theme generator incl. secondary / accent roles and
+lighter tints), `app/lib/template-customize.ts` (writes theme.css / AUDIENCE / THEME_MODE, picks the
+wizard guide sections), `app/utils/selectStarterTemplate.ts`, `Chat.client.tsx`,
+`PromptingMultipleChoice.tsx` (the six app types: CRM / Sales, Warehouse / Inventory, Project
+Management, Helpdesk, Appointment App, Landing Page — HR App and Knowledge Hub removed with their
+archetype notes and fill-in sentences; Projects added), `app/lib/stores/vertical.ts` (all six mapped)
++ `vertical.spec.ts` (updated), `app/utils/constants.ts` (six `prompify-*` template registrations),
+plus the server crash / compose / schema fixes listed at the end of this section. The local image was
+rebuilt on 2026-11-27 (`docker compose -f docker-compose.prod.yaml --profile production up -d --build`;
+Docker Desktop must be running). Locally `prompify-nginx` (no prompify.com certificates) and
+`prompify-backup` (CRLF line endings in backup-runner.sh on the Windows checkout) restart-loop — harmless,
+the app is reached directly on :5173. Template changes pushed to GitHub need no rebuild: Prompify
+downloads the template on each generation.
+
+How to test a generation locally: Docker Desktop running → rebuild command above → http://localhost:5173
+→ wizard (app type, who uses it, style, three distinct colours, a real business description) → check
+the app keeps the template's look, primary only on main actions, secondary on the header / sidebar,
+accent on active states, the style visibly changes shape / spacing / mode, names and sample data match
+the description, buttons work. Without `VITE_GITHUB_ACCESS_TOKEN` GitHub allows ~60 template downloads
+an hour. CRM is the largest template (~100k+ tokens of template code per generation): watch for slow or
+cut-off runs.
+
+**2026-12-03:** testing turned up builder problems rather than template problems; see
+"Builder reliability" above for the fixes and the next test. Warehouse generated with demo items
+(bolts) instead of the described coffee supplies — accepted by the user for now; live data not
+reaching the preview locally is also accepted.
+
+Next, in the user's order:
+1. The user tests generations locally for all six templates (in progress — Warehouse done;
+   Landing rerun, Helpdesk, Appointments, CRM still to do).
+2. Fix what the tests turn up (template or prompt side); prompt engineering on real generations
+   (token check per run, query below), especially CRM's size.
+3. Done 2026-11-30: admin-kit README committed (73b3864, user pushes); `app/routes/about.tsx` FAQ "What kind
+   of apps" now names the six app types (local, ships with the Prompify deploy).
+4. Later: portal privacy (Helpdesk `/support/status` loads all tickets client-side); commit + deploy the
+   Prompify changes (explicit paths only — the index holds the user's own staged work), then rebuild
+   the production image on the VM.
+
+**Status (2026-11-17, historical — see "Status at a glance" above): six templates built and tested
+locally; not yet on GitHub or in the wizard.**
+
+The user chose six app types: **Helpdesk, CRM, Appointments, Landing page, Projects, Inventory**.
+HR, Knowledge Hub and Invoicing were dropped. Each template is a real open-source app kept in its
+original look (the user rejected an earlier set rebuilt on one shared shell as "generic"), with
+login and its own backend removed, data wired to Prompify's data proxy, and every button working.
+They live outside this repo in `../prompify-templates/` (the `*-v2` folders; the older plain
+folders there are a rejected first version kept at the user's request, and `_sources/` holds the
+downloaded originals). Each has `.bolt/prompt` (tables to create, what the AI adapts) and
+`.bolt/ignore`, and runs locally with demo data via `npm install && npm run dev`.
+
+| App type | Folder | Original (MIT) | Prompify tables |
+|---|---|---|---|
+| Helpdesk | `helpdesk-v2` | Ticketfy | tickets, ticket_messages |
+| CRM | `crm-v2` | marmelab/atomic-crm | companies, contacts, contact_notes, deals, deal_notes, tasks, tags |
+| Appointments | `appointments-v2` | lramos33/big-calendar (moved Next.js → Vite) | staff, appointments |
+| Landing page | `landing-v2` | tailark/blocks, "Dusk" sections | leads (optional contact form) |
+| Projects | `projects-v2` | oldboyxx/jira_clone + added Backlog (sprints) and Roadmap (epics) | project, users, sprints, epics, issues, comments |
+| Inventory | `inventory-v2` | marmelab/shadcn-admin-kit demo + suppliers, stock movements, purchase orders, reorder levels | categories, suppliers, products, customers, orders, purchase_orders, stock_movements |
+
+How they talk to Prompify: each reads `window.__PROMPIFY_CONFIG` from `/env-config.js` and calls the
+data proxy directly. CRM, Inventory and Projects keep the original app's in-browser data layer
+(FakeRest, or the Jira clone's API calls answered in the browser), fill it from the tables on load
+and write every change to the proxy first. Sample rows the AI seeds may reference related rows by
+**name** (tags, sprint / epic names, assignee names, products in order baskets); the templates
+resolve names to ids on first load and save them back, because the AI cannot know uuids and the
+seed route only auto-links declared FK columns. Generic table names (users, staff, tags…) are marked
+*transactional* in every prompt so they are never linked to another app's master table.
+
+CRM and Inventory install their component library as a package instead of carrying ~450 KB of
+source in the template (less AI context): `../prompify-templates/crm-kit` (`prompify-crm-kit`,
+Atomic CRM's fork) and `../prompify-templates/admin-kit` (`prompify-admin-kit`, official
+shadcn-admin-kit). Both packages save and delete immediately (no 5-second undo window, which a
+preview reload would lose); `admin-kit`'s sidebar shows the app's `<Admin title>`.
+
+**Remaining steps, in order (2026-11-17 plan — superseded by the deep dive; kept for the GitHub /
+wizard details, which still apply to Warehouse and CRM):**
+
+1. **Button audit** of Helpdesk, CRM, Appointments and Landing (Projects and Inventory were
+   click-tested end to end): every button, link and form must work or be removed — e.g. the landing
+   page's Login / Sign Up / footer links still point at `#`.
+2. **GitHub:** one public repo per template (template import downloads the repo zip anonymously
+   unless `VITE_GITHUB_ACCESS_TOKEN` is set), plus the two kit packages. Then change the
+   `prompify-crm-kit` / `prompify-admin-kit` dependencies in `crm-v2` and `inventory-v2`
+   `package.json` from the local `file:` tarball to a public URL (e.g. a GitHub release tarball).
+   Repo names must not contain `shadcn` — `selectStarterTemplate.ts` filters those out.
+3. **Wizard:** register the repos in `STARTER_TEMPLATES` (`app/utils/constants.ts`); map the
+   verticals in `VERTICAL_TEMPLATES` (`app/lib/stores/vertical.ts`, today all `bolt-vite-react`);
+   replace the `hr` and `knowledge` options with `helpdesk` and `projects` in
+   `PromptingMultipleChoice.tsx` (options, `ARCHETYPE_NOTES`, `FILL_BLANKS_TEMPLATES`) and keep
+   `vertical.spec.ts` passing. The wizard's choice already reaches template selection through the
+   `selectedVertical` store, so no LLM selection is involved for wizard prompts.
+4. **Test inside real Prompify** (only a fake proxy was used so far): generate one app per template,
+   check the data action creates the tables, the sample rows resolve, and the AI edits stay in the
+   template's style. CRM is the largest (~180 source files) and the most likely to strain the AI.
+
+Constraints that still hold: the system prompt requires a Vite project (`vite.config.ts`, host
+true, port 5173) — all six templates comply; never register a template that does not preview in a
+WebContainer; keep MIT notices; no AGPL / GPL / unlicensed sources.
+
+#### Template deep-dive process (decided by the user 2026-11-25 — supersedes the fast pass below)
+
+The user judged the first pass "too fast and not deep enough". Each template is now done ONE AT A
+TIME, fully, before the next (Helpdesk first; expect days to a week per template), and before any
+further prompt engineering:
+1. **Breakdown + strip**: UI (screens, components, buttons), DB (tables, columns), logic (rules,
+   data flow). Remove everything not needed for a solid basic version; record what went and why.
+2. **Function spec** (`SPEC.md` in the template repo): every screen, button / form → effect and
+   data written, every table / column, every rule, plus a test checklist; the core must be stable
+   and every function working.
+3. **Placeholders**: everything the wizard should change becomes a named variable in ONE config
+   with working defaults (the template still runs as-is): identity (app name, tagline, logo text,
+   company, contact), colours (primary / secondary / accent + neutrals: background, surface,
+   border, text, muted), look (font, sizes, spacing, radius, shadows), wording, domain lists,
+   sample data.
+4. **Wizard mapping files in the repo**, one per question: colours (which placeholders, which
+   files), style (per brand: font, spacing, margins, radius, shadows, density — detailed),
+   audience (minor for now), and the description file — the backbone: how the user's description
+   adjusts placeholders and logic while staying stable (what may change, what never changes,
+   recipes).
+Token check after every test generation: `select chat_id, count(*), sum(prompt_tokens),
+sum(completion_tokens) from token_usage group by chat_id` (local DB). Baseline 2026-11-25: Helpdesk
+old prompt 102k in / 21k out; new prompt 90k in / 11.5k out; Appointments 165k in / 25k out over 6 calls.
+
+**Helpdesk deep dive — progress (started 2026-11-25; do not start another template until done)**
+
+Step 1 breakdown (agreed with the user):
+- UI: Dashboard (/dashboard: 4 stats, date range, recent replies, pending), ticket queue
+  (/tickets + /open /pending /closed, search), staff new ticket (/tickets/new), ticket page
+  (/tickets/:id: status, priority, custom fields, conversation, reply, delete), Settings
+  (custom ticket fields), public /support (submit) and /support/status (check + reply).
+- DB: tickets, ticket_messages, ticket_fields (custom fields; values in tickets.custom_fields).
+- Logic: staff reply open→pending; customer reply → open; delete removes messages first; search
+  over subject / description / requester / department / custom values; STATUSES, PRIORITIES,
+  DEPARTMENTS, CURRENT_USER in src/lib/helpdesk.ts.
+- Approved removals: header bell (dead button), sidebar "Online" dot, header user dropdown (only
+  linked Settings), StatsCard `trend`, unused components/index.ts and pages/index.ts, the four
+  queue routes → one Tickets page with status tabs.
+- Approved clean-ups: shared Input / Select / Textarea / Label; one TicketForm shared by staff
+  new-ticket and public submit; rename AdminDashboard → Dashboard, Dashboard → TicketQueue.
+- Not added (basic version): assignees, SLAs, canned replies, email notifications.
+- Limitations to document in SPEC.md: 1,000-row load limit; ticket delete is not atomic.
+- **Open task — public portal privacy:** /support/status loads ALL tickets into the visitor's
+  browser and matches number + email client-side, so in a published customer-facing app anyone
+  can read every ticket via the data proxy. Needs a server-side lookup in Prompify (an endpoint
+  that returns one ticket for number + email). Until then 'customers' mode is not safe for real
+  customer data. Not yet scheduled.
+**Step 1 DONE (2026-11-25, local, not pushed):** all removals and clean-ups applied — new
+`src/components/ui/FormControls.tsx` (Input, Select, Textarea, Label, Field; no raw styled
+controls left), `src/components/TicketForm.tsx` (variant 'staff' | 'public'), `src/lib/custom-fields.ts`
+(FIELD_TYPES, sortFields), `src/pages/Dashboard.tsx` (was AdminDashboard), `src/pages/TicketQueue.tsx`
+(was Dashboard; status tabs via ?status=). tsc, eslint (0 warnings) and build clean. Full
+click-through `%TEMP%/claude-browser/flow-helpdesk-full.cjs` (AUDIENCE 'both', demo data): 40/40
+checks pass — dashboard range, sidebar + collapse, tabs, search incl. custom values, new ticket,
+priority / status / custom field / reply (open→pending) / delete, Settings add / validate / edit /
+reorder / delete, fields on the form, public submit / find / reply / reaches queue.
+**Step 2 DONE (2026-11-25, local, not pushed):** `helpdesk-v2/.bolt/SPEC.md` — roles and AUDIENCE,
+every screen and button, the 3 tables, the 7 rules, the look / wording files, 7 known limitations,
+and the test checklist. `.bolt/` is not imported by Prompify, so the spec costs no tokens. The
+automated checklist is `.bolt/test/flow-full.cjs` (43 checks, passed twice in a row).
+**Step 3 DONE (2026-11-26, local, not pushed):** placeholders in one place, with working defaults:
+`src/config/app.ts` (APP name / tagline / description / company / supportEmail, LOCALE, AGENT,
+STATUSES / PRIORITIES as value + label + tone with STATUS constants for the rules,
+DEFAULT_PRIORITY, DEPARTMENTS, dashboard ranges and list size), `src/config/text.ts` (all on-screen
+wording built from TERMS; no wording left in components), `src/theme.css` (neutrals, brand palette,
+meaning colours, plus new look tokens: --font-size-base, --heading-weight, --letter-spacing,
+--card-padding, --control-padding-x/y, --radius-button, --radius-badge — each used with a fallback),
+`src/prompify-settings.ts` (AUDIENCE). New shared `ui/Badge.tsx`; `font-heading` utility; tab title
+and meta description set from APP in main.tsx. Proven by swapping values (name, ticket→request,
+a status label, base size, pill buttons) — all screens followed. Full test 43/43 twice.
+**Step 4 DONE (2026-11-26, local, not pushed):**
+- Template: `helpdesk-v2/.bolt/wizard/` — README, `description.md` (signals → placeholder changes,
+  order of work, the never-change core, recipes A–F: new list page, assignees, field with logic,
+  new status, renaming, dashboard numbers), `colours.md`, `style.md` (`## all-styles` + one section
+  per brand with class-level instructions for this template's components), `audience.md`
+  (`## team | customers | both`). `.bolt/prompt` trimmed to point at them.
+- Prompify: `template-theme.ts` now writes per-brand look tokens (`BRAND_LOOKS`: base size, heading
+  weight, letter spacing, card / control padding, button / badge radius); `template-customize.ts`
+  `markdownSections()` + `wizardGuides()` pick only the matching sections and fall back to the full
+  design file for a style a template has no section for (or a template without wizard files);
+  `getTemplates` adds them as "HOW TO APPLY THE USER'S DESCRIPTION AND CHOICES"; the template-mode
+  wizard prompt no longer embeds the full design files. 19 unit tests, tsc and eslint clean.
+- Check on the real files (Apple + orange + both): theme tokens written, AUDIENCE set, sections sent
+  = description, colours, all-styles, apple, both (~11k chars). Per generation the AI now gets ~16 KB
+  of template-specific instructions vs 15–25 KB for a generic design file before.
+Next: rebuild the local app image, generate Helpdesk with a few answer combinations, compare tokens
+and quality with the baseline, fix what the AI gets wrong in the mapping files; then push.
+
+**Appointments deep dive — started 2026-11-26** (the user moved on while testing Helpdesk in
+Prompify themselves). Step 1 approved: remove the "Calendar settings" panel (nothing in it was
+saved; working hours there never reached the booking page) — hours, visible hours and badge style
+become config placeholders used by calendar AND booking; remove unused button-group, the year view,
+and the accordion / switch dependencies; one shared appointment form for add + edit; wording and
+identity into config; trim demo data; ADD client_name / client_email / client_phone columns
+(online bookings stored them inside the description before). Verify: the details dialog after
+delete.
+**Step 1 DONE (2026-11-26, local, not pushed):** all of the above applied. New `src/config/app.ts`
+(APP, WORKING_HOURS, VISIBLE_HOURS, BADGE_VARIANT, EVENT_COLORS, BOOKING) and `src/config/text.ts`
+(all wording, TERMS appointment / staff member / client — so Step 3 is largely done too);
+`dialogs/event-form.tsx` shared by add + edit (client fields, optional notes, end-after-start rule);
+details dialog shows the client and closes after delete; Today button got an aria-label; day-view
+"Happening now" dot uses the theme success colour; demo data replaced by ~25 realistic client
+appointments; `booking/booking-settings.ts` folded into config; `.bolt/prompt` updated (client
+columns in the table definition). tsc + build clean. Full click-through
+`.bolt/test/flow-full.cjs` (29 checks, AUDIENCE 'both') passes twice. Not testable headless: drag and
+drop — check by hand. **Step 4 note:** `.bolt/ignore` marks `src/components/ui/**` read-only for the
+AI, which blocks restyling buttons / inputs for a style — revisit when writing style.md.
+**Step 2 DONE (2026-11-26, local):** `appointments-v2/.bolt/SPEC.md` — roles and AUDIENCE /
+THEME_MODE, every screen (header, frame, month / week / day / agenda, details, add / edit, booking
+page), the 2 tables, 5 rules, look / wording files, 7 limitations (notably: no double-booking check
+in the staff calendar, booking not protected, browser-local time zones, drag needs a mouse) and the
+checklist. Writing it found that clicking a month-view day number opens the day view — added to
+the test (now 30 checks, passing). Step 3 placeholders are mostly in place from step 1; next:
+finish step 3 (theme look tokens like Helpdesk) → step 4 wizard files.
+**Step 3 DONE (2026-11-26, local):** look tokens added to `theme.css` `:root` with defaults equal to
+the original Big Calendar values (--radius-button / --radius-badge = radius − 2px, --font-size-base
+16px, --heading-weight 600, --letter-spacing, --card-padding 1.25rem, --control-padding-x/y
+0.75rem / 0.5rem) and wired into shadcn button (radius), input / textarea / select trigger (padding,
+min-h-9 instead of fixed h-9 so the default size is unchanged), badge (radius), booking cards
+(padding), page titles + month label (`font-heading`, new Tailwind fontWeight), html font size /
+letter spacing in globals.css. Default look verified unchanged by screenshot; the generated Apple
+theme shows pill buttons, taller inputs, more card padding. Full test 30/30.
+**Step 4 DONE (2026-11-26, local):** `appointments-v2/.bolt/wizard/` — README, `colours.md` (both
+modes, shadcn class names, `accent` = hover vs `highlight` = brand accent, appointment colours stay
+labels), `style.md` (`## all-styles` with the editing order and current classes + 10 brand
+sections for header, calendar frame, view switcher, badges, dialogs, booking page),
+`audience.md`, `description.md` (signals incl. opening hours / services / statuses, never-change
+core, recipes A–G: services, management page pattern, status, per-staff hours, no double bookings,
+buffers, renaming). `.bolt/ignore` narrowed (user agreed): buttons, inputs, select, badge, dialog,
+label, avatar are now editable; calendar, time-input, single-day-picker, popover, scroll-area,
+tooltip, form, avatar-group stay read-only. `.bolt/prompt` points at the guides. Import-step check
+(Linear + its colours + customers): theme with both modes + Linear look tokens, AUDIENCE and
+THEME_MODE set, sections = description, colours, all-styles, linear, customers (~12k chars).
+Appointments is ready for a real generation test once pushed (`prompifysup-hub/appointments`).
+
+**Projects deep dive — started 2026-11-26.** Breakdown: Jira clone (React 16, styled-components 4,
+react-beautiful-dnd — kept, upgrading is risky); board / backlog + sprints / roadmap of epics /
+issue panel / search / create / settings all worked; 6 tables. Found: commercial Circular fonts
+bundled by the original author, the real Jira logo + Jira default project artwork + Jira favicon,
+an Atlassian help-centre link on the error page; colours hard-coded in JS (`shared/utils/styles.js`
++ ~70 raw values in screens, 7 colour-maths calls) so wizard palette / style / dark mode cannot reach
+it yet; no way to manage team members; "Backlog" was both a status and a page; desktop only (≥1000px,
+kept as a limitation).
+**Step 1 DONE (2026-11-26, local, not pushed; user approved A–G):** (A) removed the unused guest
+sign-in screen, `authToken.js` and its route; (B) neutral 3-column logo (`Logo.jsx`), project tile =
+first letter on the brand colour (`ProjectAvatar.jsx`), SVG favicon; (C) error page = plain message +
+Reload button (forest image and Atlassian link removed); (D) Circular fonts deleted, all text uses
+`var(--font-sans)` from new `src/theme.css` (default free Figtree; the jira icon font from the MIT repo
+stays); (E) unused Tooltip and icon names removed, dead "Not implemented" sidebar code removed;
+(F) status `backlog` labelled "To do" (value unchanged), one issue-key format (TYPE-XXXXXX) in panel and
+search; (G) NEW Team section in Project settings: add / edit (name, email, validated) / remove
+members; the first user ("You") cannot be removed; removing someone unassigns them and gives their
+reported issues to the signed-in user, comments stay (author shown as "Former member"). New routes
+POST/PUT/DELETE `/users` in `server/index.js`. Build clean. New `.bolt/test/flow-full.cjs` (42 checks,
+demo data) passes. Not covered headless: drag between sprints and roadmap bar drag (verified in the
+earlier pass) — check by hand. Next: Step 2 SPEC.md, then Step 3 (move every colour to theme tokens,
+wording to config).
+**Step 2 DONE (2026-11-26, local):** `projects-v2/.bolt/SPEC.md` — one role (no login, everyone acts
+as the first user), every screen (board, backlog, roadmap, issue panel, create, sprint / epic dialogs,
+search, settings + team, error page), the 6 tables + the sample-data name→id linking + the API routes,
+7 rules, look / wording files, 8 limitations (no login, no live updates between people, desktop only,
+fixed 4 statuses / 3 types, hours not story points, mouse drag, no notifications / due dates / labels
+/ attachments, demo data outside Prompify), checklist. Writing it found and fixed: the create form's
+Assignees tip never showed (`tio` typo); sprints accepted an end date before the start (now refused
+like epics — note `Form` `validate` replaces `validations`, so all rules sit in `validate`); a board card
+crashed on an unknown assignee id. Test now 43 checks (adds "sprint without a name is refused"),
+passing twice; the date rule checked by a probe. Next: Step 3.
+**Step 3 DONE (2026-11-26, local):** theme — `src/theme.css` now holds every colour ("R G B", the
+same variable names Prompify's generator writes: background, foreground, card, muted,
+muted-foreground, border, input, hover, primary(-foreground), ring, accent(-foreground), success,
+warning, destructive(-foreground), shadows) for `:root, .light` (defaults = original Jira values) and
+`.dark`, plus the look tokens (font, --font-size-base, --heading-weight, --letter-spacing,
+--card-padding, --control-padding-x/y, --radius, --radius-button, --radius-badge).
+`shared/utils/styles.js` maps them to the old `color.*` names (in-between shades via `color-mix`, e.g.
+textDark, backgroundMedium, the left bar = primary darkened), `font.size()` scales with
+--font-size-base, new `font.heading`, mixin darken / lighten / rgba use color-mix for theme colours and
+the color library only for hex label colours. All ~45 radius values, control heights / padding, board
+card padding, page-title weight and every raw #fff / white surface in Styles.js wired to tokens; SVG
+loader reads the variables at runtime; spinner uses style fill. No light / dark switch (the generated
+theme puts the style's mode on :root). Checked by screenshot: default identical to before, .dark, and
+generated Apple / Linear / custom-palette themes. Placeholders — `src/config/app.js` (APP tab title,
+STATUSES with tone + STATUS initial / done, ISSUE_TYPES, PRIORITIES, defaults, CATEGORIES, EPIC_COLORS,
+BOARD / SPRINT / ROADMAP numbers; `shared/constants/*` now derived from it, all literal 'done' /
+'backlog' / 'task' / '3' replaced) and `src/config/text.js` (TERMS + every on-screen string, incl.
+validation messages, server defaults, CSS `content:` texts). Swap test (issue→task, sprint→cycle,
+epic→initiative, an extra "In review" status) changed the board columns and all wording; reverted.
+Test 43/43. `.bolt/prompt` and SPEC §5 / limitation 4 updated. Not changed: demo data (10 issues; only
+used outside Prompify). Next: Step 4 wizard files.
+**Step 4 DONE (2026-11-26, local):** new placeholder `FEATURES { sprints, roadmap }` in config/app.js
+(false = plain Kanban: no Backlog page / sprint fields / sprint header, board shows every issue; no
+Roadmap page / epic fields) — common requests now cost a config edit instead of code removal; probe
+checked both off, test 43/43 with both on. `projects-v2/.bolt/wizard/`: README, `colours.md` (palette
+→ where it shows; `color.*` names; status tags via `tone`; label colours stay), `style.md`
+(`## all-styles` with the styled-components editing order and current look + 10 brand sections in
+CSS terms), `audience.md` (always a team tool; customers / both = client work → epics or a client
+field per client, optional read-only progress page; no-login warning), `description.md` (signals incl.
+FEATURES, stages, types; never-change core; recipes A–G: due dates, labels, client field, story
+points, several projects, read-only /progress page, renaming). `.bolt/ignore` narrowed like
+Appointments: Select / Modal / DatePicker `Styles.js` now editable (their .jsx stay read-only),
+`shared/constants/**` added (derived from config). `.bolt/prompt` intro no longer says "do not
+restyle", status / type values point at config, ADAPT list replaced by a pointer to the guides, rules
+for wording / colours. Import-step check: Linear + customers → dark theme, sections description,
+colours, all-styles, linear, customers (~14.4k chars); custom palette + Apple + team → light theme,
+sections …, apple, team; 24 read-only files. Projects is ready for a real generation test once pushed
+and registered locally (it is NOT yet in the local STARTER_TEMPLATES / VERTICAL_TEMPLATES).
+
+**Colour balance + style fix (2026-11-26, user feedback after testing two Helpdesk generations):**
+"the brand choice barely changes anything" and "primary is everywhere, too little secondary /
+accent". Findings from the two chats in the local DB: the themes DID differ (Apple 0.875rem radius,
+pill buttons, SF font; Airbnb 1.25rem, 8px buttons, Nunito) but Helpdesk's `.bolt/ignore` still had
+`src/components/ui/**` read-only, so the AI could not restyle Button / Badge / Card / FormControls
+as style.md asks; Apple's SF font does not exist on Windows (fell back to Arial). Secondary only
+tinted surfaces, accent was used in 1–2 places. Changes: `template-theme.ts` now writes `--secondary`
+/ `--secondary-foreground` (the user's exact secondary; toned down in dark mode when pale), `--accent`
+= the user's exact accent for fills (softened in dark mode when very pale) + `--accent-strong`
+(readable as text / lines); light-mode surface tints lowered (bg 0.22→0.07, muted 0.5→0.2, border
+0.3→0.2) since secondary now has real surfaces; Apple loads Inter as fallback font; 2 new tests (21).
+Templates: Helpdesk — top header + portal header `bg-secondary`, active nav / status tabs / portal
+tabs / agent avatar / "high" tone `bg-accent`, resolution icon `text-accent-strong`; `.bolt/ignore`
+no longer locks `src/components/ui/**`. Appointments — new Tailwind name `brand-secondary` (shadcn
+`secondary` stays the neutral button) on the staff header and booking header; today, the Today strip
+and the active view button `bg-highlight` (+ `highlight.strong`); test passes. Projects — left bar
+`color.brandSecondary`, project tile + active sidebar link `color.accent`, Today line
+`color.accentStrong`; test 43/43. Each template's theme.css defaults got the three new variables
+(defaults keep the original look where possible) and each colours.md got the new mapping + a "balance
+the three colours" rule. Needs a Prompify image rebuild (generator change) and a push of helpdesk-v2.
+
+**Landing deep dive — started 2026-11-26.** Breakdown: Tailark Dusk sections (React 19, Tailwind 4,
+shadcn), no theme.css (oklch colours in globals.css) so the wizard palette / style never reached it;
+real companies' logos (logo strip, Google / Trustpilot / G2 rating badges, footer AI-summary buttons),
+real people (GitHub avatars of Théo Balick / shadcn in the hero, a named testimonial + stock video),
+incoherent placeholder copy, every link `#`, no contact form despite `lib/leads.ts`, a SaaS-only
+map / uptime / chart section with heavy deps.
+**Step 1 DONE (2026-11-26, local, not pushed; user approved A–G):** removed `components/logos/*`
+(13), `sections/pipeline-features.tsx`, `components/ui/chart.tsx`, npm `dotted-map` + `recharts`;
+hero = headline + Contact us / See what we offer + photo + star rating line; partner strip = names as
+text; testimonials = made-up names, initials, a photo (no video, no logos); photo-features card
+illustration (fake person + money) → photo; logo = neutral mark + `SITE_NAME` ("Nestwise"); footer =
+in-page links, email / phone, © year + name; header menu → #features / #pricing / #testimonials /
+#faq, Login removed, "Contact us" → #contact, mobile menu closes on tap; section ids + scroll-mt;
+smooth scroll; NEW `sections/contact.tsx` (name, email, phone, message; validation; Sending… /
+error / thank-you / send another; saveLead source "contact form"); every Get Started → #contact;
+index.html title + description; `.bolt/prompt` and README updated. Test `.bolt/test/flow-full.cjs`
+(15 checks: no removed names visible, all 28 links resolve, menu / hero scroll, form errors / bad
+email / thank-you / saveLead called / reset, FAQ opens, mobile menu) passes twice; build clean.
+Copy is still the mixed placeholder — Step 3 replaces it with one coherent example via config.
+**Step 2 DONE (2026-11-26, local):** `landing-v2/.bolt/SPEC.md` — roles (visitor; owner reads `leads`
+in Prompify), the 12 sections with file / id / links, the contact form's states, site identity, the
+`leads` table, 5 rules (every link resolves, CTAs → contact, no third-party logos / real people, one
+h1, form keeps values on failure), look / wording files, 6 limitations (no spam protection or email
+notification, no admin page, one page, placeholder content, Unsplash photos, dark follows system).
+Found and fixed: the pricing heading was a second `h1`. Test now 18 checks (adds one-h1 and the
+failed-save path: error shown, values kept), passing twice; tsc + build clean. Next: Step 3 (theme.css
+in Prompify's format + config for all wording / content).
+**Step 3 DONE (2026-11-26, local):** NEW `src/theme.css` in Prompify's variable names (defaults = Dusk
+dark; `.light` block too) and `src/prompify-settings.ts` (`THEME_MODE`, forced by next-themes — the
+site shows the style's mode, no system switch); globals.css rewritten: `@theme inline` maps the
+variables (shadcn `secondary` = neutral, `accent` = hover, new `brand-secondary`, `highlight`,
+`highlight-strong`), radius scale from `--radius`, `font-heading` utility, html font-size =
+`--font-size-base`, letter spacing; the unused "mist" / "veil" theme blocks, oklch values and self-
+referencing font / shadow lines removed. Look tokens wired: buttons (radius-button, height / padding
+from control padding), cards `p-[calc(var(--card-padding)*2)]`, inputs, "Popular" radius-badge,
+headings `font-heading`. Colour roles: side feature card + first quote card `brand-secondary`, second
+quote card + "Popular" `highlight`, stars + thank-you tick `highlight-strong`, primary for buttons /
+links. NEW `src/config/site.ts` holds ALL content (SITE, NAV, HERO with nullable rating, PARTNERS empty
+= hidden, FEATURES, ABOUT with icon names, STATS, PRICING any number of plans, TESTIMONIALS, FAQ, CTA,
+CONTACT form texts, FOOTER) with one coherent example (Nestwise, a family budgeting app); every section
+reads it; document.title = SITE.title. Checked: default screenshot = original Dusk look; generated
+Apple (light) and Linear (dark) themes with the user's palette show all three colours; content swap
+(new name, no partners, no rating, 2 plans) works; Prompify's import step writes theme.css + THEME_MODE
+(light for Apple, dark for Linear). Test 18/18. `.bolt/prompt` and SPEC §5 updated. Next: Step 4.
+**Step 4 DONE (2026-11-26, local):** `landing-v2/.bolt/wizard/`: README, `colours.md` (palette → where
+it shows, shadcn vs brand names, balance rule, text on photos), `style.md` (`## all-styles` editing
+order + current look + 10 brand sections in Tailwind terms), `audience.md` (team = internal public page
+without pricing, "Ask the team" form; customers = default conversion page, social proof only if real;
+both = customer page + careers section / second form source), `description.md` (signals → site.ts
+blocks, which sections to remove, never-change core incl. one h1 and section ids, house pattern for
+new sections, recipes A–G: booking request in the contact form (extras written into `message`, leads.ts
+read-only), newsletter, hours + location (maps search link, no iframe), menu / services, team,
+gallery, social links as text). `.bolt/ignore`: button + card now editable (7 read-only files).
+`.bolt/prompt` points at the guides ("do not restyle" removed). Import-step check: Linear + customers →
+THEME_MODE dark, sections description, colours, all-styles, linear, customers (~12.2k chars); Airbnb +
+user palette + both → light, …, airbnb, both; custom + Apple + team → light, …, apple, team. Landing is
+ready for a generation test once pushed (prompifysup-hub/landing) and registered locally (wizard
+`landing` still maps to bolt-vite-react).
+
+**Warehouse deep dive — started 2026-11-27** (`inventory-v2` → prompifysup-hub/inventory). Breakdown:
+shadcn-admin-kit demo reworked into a warehouse (items, stock movements, purchase orders, suppliers,
+locations, categories, dashboard); components from the `prompify-admin-kit` package. Found: the
+package was installed from a local `file:` tarball and the `../admin-kit` (and `../crm-kit`,
+`_sources`) folders had been deleted by the user, so the template could never install inside
+Prompify; category cards loaded the shop demo's poster images (broken); the item list's toggle filter
+was full-width and pushed Create / Export off screen; a received PO could be set back to draft in the
+form and received again (stock booked twice); stock out could go below zero; deleting an item left
+orphan movements; shop leftovers (customers / orders / reviews / posters labels, price / sales fields,
+"Jane Doe").
+**Step 1 DONE (2026-11-27, local; user approved A–G):** (A) `../prompify-templates/admin-kit` rebuilt
+from the installed copy (`dist/`, `package.json` without dev deps, MIT LICENSE, README,
+`prompify-admin-kit-1.0.0.tgz` 124 KB, git init with remote prompifysup-hub/admin-kit — the user
+creates the repo, pushes and tags `v1.0.0` — done 2026-11-27); the template depends on
+`https://codeload.github.com/prompifysup-hub/admin-kit/tar.gz/refs/tags/v1.0.0`. **Tested in a
+WebContainer:** registry tarball URLs and GitHub `codeload` tag tarballs install (exit 0, 104 packages
+incl. peers, `dist/` present); jsDelivr and raw.githubusercontent.com URLs fail with ECONNRESET
+"socket hang up" even though both send CORS / CORP headers, and `github:` specs fail (ENOENT) — so
+template packages must come from npm or codeload. `npm install` locally + tsc + build + the 25-check
+test pass with the downloaded package. Why not
+vendor it: `selectStarterTemplate.ts` puts the content of EVERY template file (read-only ones too)
+into the chat, so 1 MB of kit code would cost every generation. Proven: a WebContainer (Prompify's
+`@webcontainer/api`, test page in the session scratchpad `wc-test/`) installs a dependency given as a
+tarball URL (`npm install` exit 0).
+(B) categories = DataTable with item counts + edit page listing the category's items; (C) toggle
+filter `w-auto` + wrapping actions; (D) PO status only via buttons (status field removed from the
+form), new "Cancel order" (confirm), received / cancelled POs render a read-only summary, and the data
+layer refuses updates to them and deletes of received ones (`RULE_ERRORS` in providers/index.ts);
+(E) a movement that would take stock below zero is refused ("Not enough stock: only N unit of …");
+(F) deleting an item with movements or PO lines is refused; (G) labels file rewritten with only used
+keys, NUMBER_FIELDS / `sales` cleaned, user "Warehouse team", Items menu icon. tsc clean. New
+`.bolt/test/flow-full.cjs` (25 checks: dashboard, list layout, reorder filter, create item, the
+negative-stock refusal, stock out, transfer, receive PO → +20 and read-only, received PO without
+delete, cancel draft, create PO, both delete rules, categories, suppliers, locations) passes twice.
+**Step 2 DONE (2026-11-27, local):** `inventory-v2/.bolt/SPEC.md` — one role (no login), layout, every
+screen (dashboard, items + side panel, stock movements, purchase-order life cycle incl. read-only
+received / cancelled, suppliers, locations, categories), the 6 tables + sample-data name linking, 7
+rules (all in the data provider), look / wording files (restyle the package only via `data-slot` CSS
+or `className`), 8 limitations (no login, one location per item, no lots / expiry, no partial
+receipts, no dispatch, reload to see others' changes, USD, demo data outside Prompify). Writing it
+found and fixed: opening stock on a new item never appeared in its history (now booked as a "Stock
+in — Opening stock" movement via products beforeCreate / afterCreate); suppliers, locations and
+categories in use could be deleted, orphaning items / orders (now refused with "… is still used by N
+items …", `REFERENCES` + `assertNotReferenced`). Test now 31 checks (adds opening stock, Reorder
+prefill, location / supplier delete guards, unused location deleted), passing; tsc + build clean.
+Next: Step 3 (theme.css in Prompify's format incl. sidebar = brand secondary, look tokens via
+`data-slot` CSS, THEME_MODE for the package's light / dark switch, config for wording + currency).
+**Step 3 DONE (2026-11-27, local):** NEW `src/theme.css` (Prompify's variable names; defaults = the
+original neutral shadcn look converted from oklch, `.dark` block) loaded from main.tsx (a generated
+theme may start with a Google-Fonts `@import`, which must not land mid-file); NEW
+`src/prompify-settings.ts` THEME_MODE, seeded into the package's theme store (`localStorage
+RaStore.theme`) on the first visit — the package's ThemeProvider otherwise defaults to the system
+setting; index.css rewritten: `@theme inline` maps the variables (shadcn `secondary` = neutral,
+`accent` = hover, `sidebar` = brand secondary, `sidebar-accent` / `highlight` = brand accent,
+`highlight-strong`), oklch blocks and the stray HSL sidebar block removed, html font-size / letter
+spacing, and UNLAYERED `data-slot` rules that apply the look tokens to the package without editing it
+(button radius + h-9 / h-10 height and padding, input / textarea / select-trigger padding, card
+`--card-spacing` = card-padding × 1.5 + shadow, page titles `h2.text-2xl` heading weight). Dashboard
+card circles = `bg-highlight` (their figure is now a `<p>`, not a heading). NEW `src/config/app.ts`:
+APP (name, currency, locale), UNITS, LOCATION_TYPES, PURCHASE_ORDERS (prefix, reorder quantity),
+DASHBOARD (list sizes), `formatMoney()` — used by every amount (4 places had USD hard-coded). All
+remaining wording moved to `i18n/en.ts` (pos.products / stock_movements / purchase_orders / suppliers
+/ locations / rules / user, locations.types); list filters became `useFilters()` hooks so placeholders
+translate; `RULE_ERRORS` read `pos.rules` through `i18nProvider.translate`. Checked: default
+screenshot = original look; seeded dark; generated Apple (green sidebar, peach active item and card
+circles, red Save, pill buttons, taller fields) and Linear (dark); swap test (name, EUR, "Materials")
+works and was reverted; Prompify's import step writes theme.css + THEME_MODE (light Apple / dark
+Linear). tsc + build clean, test 31/31. `.bolt/prompt` and SPEC §5 updated. Next: Step 4.
+**Step 4 DONE (2026-11-27, local):** `inventory-v2/.bolt/wizard/`: README, `colours.md` (palette → sidebar
+/ active item + KPI circles / main actions; shadcn vs brand names; balance rule), `style.md`
+(`## all-styles`: restyle the package only via unlayered `data-slot` rules in index.css — the real
+slot list was checked against the package (`sidebar-menu-button` / `[data-sidebar="menu-button"]`,
+`table-*`, `dialog-content`…; badges have no slot) — then className on the template's own screens;
+current look; 10 brand sections in CSS terms), `audience.md` (always a staff tool; customers / both
+→ dispatch orders recipe, optional read-only availability page, no-login warning), `description.md`
+(signals → config / en.ts / sample data; never-change core = the stock rules; resource pattern;
+recipes A–H: extra item fields incl. barcode via the full-text search, dispatch / sales orders that
+book `out` movements, stock takes → adjustments, partial receipts, stock per bin (large, warn),
+expiry alerts, read-only availability page, renaming). The last raw colours (+n / −n in
+StockMovementType.tsx) now use `text-success` / `text-destructive`. `.bolt/ignore` loses the
+non-existent `src/hooks/**` (7 read-only files). `.bolt/prompt` points at the guides. Import-step
+check: Linear + customers → THEME_MODE dark, sections description, colours, all-styles, linear,
+customers (~13.4k chars); Airbnb + user palette + both → light, …, airbnb, both; custom + Apple + team
+→ light, …, apple, team. tsc + build clean, test 31/31. Warehouse is ready once `inventory-v2` is pushed
+and wired into the local wizard (wizard `inventory` still maps to `bolt-vite-react`).
+
+**CRM deep dive — started 2026-11-27** (`crm-v2` → prompifysup-hub/crm). Breakdown: Atomic CRM (Marmelab,
+MIT) with the leads home page (KPIs, tabs, bulk actions), contacts (notes, tasks, tags, status),
+companies grid, deal pipeline, a separate phone layout; 8 tables; components from `prompify-crm-kit`.
+Found: the kit was installed from the deleted `../crm-kit` folder (same problem as Warehouse); 191
+source files / ~512 KB (~130k tokens per generation); Atomic CRM logo + name and a Marmelab welcome
+card; demo data with photos of people from marmelab.com and lorem ipsum (Faker, 500 contacts / 1,200
+notes); Gravatar (hash of every contact email) and favicon.show lookups; note attachments saved as
+blob: URLs (broken after reload; Prompify has no file storage); 3 unused files (the earlier "11" were
+mostly used — imports carry the `.tsx` extension).
+**Step 1 DONE (2026-11-27, local; user approved A–F):** (A) `../prompify-templates/crm-kit` rebuilt from
+`crm-v2/node_modules` (dist, package.json without dev deps, MIT LICENSE.md, README, git init with
+remote prompifysup-hub/crm-kit — **the user must create, push and tag `v1.0.0`**); `package.json` now
+`https://codeload.github.com/prompifysup-hub/crm-kit/tar.gz/refs/tags/v1.0.0` (lock file not updated
+yet — npm can't resolve it until the tag exists). (B) `providers/fakerest/dataGenerator/` (Faker, 19
+files) replaced by `providers/fakerest/demoData.ts` (seeded, no Faker: a design studio's 12 client
+companies, 60 contacts over the last 60 days, 90 notes, 24 deals, 40 tasks incl. overdue ones,
+initials instead of photos); `faker` / `@types/faker` removed from package.json. (C) unused
+DealsChart / HotContacts / dashboard TasksList deleted, `@nivo/bar` removed. (D) note attachments
+removed (FileInput, AttachmentField, NoteAttachments, the mobile attach button, types, provider
+mapping); a note now just needs text ("Write a note first"). (E) no outside lookups: companies show
+an uploaded logo or their initial, contacts an uploaded picture or initials; getContactAvatar /
+getCompanyAvatar / getFaviconUrl / fetchWithTimeout / unsupportedDomains deleted. (F) neutral logo
+mark (logo_light / logo_dark), title "CRM", Marmelab welcome card deleted, "Install Atomic CRM" step →
+"Set up your CRM", inbound-email message removed. Result: 169 files / ~477 KB (−35 KB). tsc + build
+clean. New `.bolt/test/flow-full.cjs` (16 checks: leads count, KPIs, no branding visible, Hot tab,
+search + clear, Overdue tab, bulk "Set status", add lead, note, task, empty-note refusal, create
+company, create deal + company required, no requests to gravatar / favicon.show / marmelab) passes
+twice. Next: user pushes crm-kit + tag → `npm install` in crm-v2 → Step 2 SPEC.
+**Step 2 DONE (2026-11-27, local):** crm-kit pushed + tagged by the user; `npm install` ran (installs in
+a WebContainer: 99 packages); tsconfig `types: ["node"]` (faker gone). `.bolt/SPEC.md` written (screens
+incl. KPI and tab definitions, phone layout, 8 tables, rules, what is not included, checklist). Bugs found
+while writing it and fixed: (1) deleting a contact left its notes and tasks, deleting a deal left its
+notes → cascades in `providers/fakerest/dataProvider.ts` (`deleteChildren`); (2) a company with
+contacts or deals could be deleted (orphans) → `beforeDelete` guard, message "This company still has
+contacts or deals. Move or delete them first."; (3) the company Activity tab showed the WHOLE CRM's
+activity for id 0 (`if (companyId)` / `if (filter.company_id)` checks in activity.ts and ActivityLog.tsx →
+`!= null`); the demo data now numbers ids from 1 like a real table (DealShow / DealEdit also used
+`id ? …`). These rules live in the fakerest provider, which Prompify's provider also wraps, so they hold
+in generated apps. Test now 21 checks (+ company activity only its own, delete refused / empty company
+deleted / contact deleted), passes twice; build clean. Next: Step 3 (theme via crm-kit data-slot CSS +
+THEME_MODE, KPI "qualified" / "hot" statuses into config, wording cleanup, config).
+**Step 3 DONE (2026-11-27, local):** `src/theme.css` (Prompify variable names, default = the original
+neutral oklch look converted to RGB) imported from main.tsx; index.css `@theme inline` maps it (shadcn
+`secondary` / `accent` keep their meaning; brand colours are `brand-secondary` and `highlight` /
+`highlight-strong`), keeps the avatar tints, and restyles crm-kit by data-slot (button / input /
+textarea / select-trigger sizes, card spacing; the card's `ring` outline became an `outline` so
+`--shadow-card` can be added; the kit's secondary-button hover mixed raw `var(--secondary)` → fixed
+rule). Colour roles: header + phone bars + pull-to-refresh = brand secondary; active lead tab = accent;
+header active underline + KPI trend lines = accent-strong; ~15 hard-coded greys / greens / orange →
+theme classes (tag chips keep text-black on their pastel colours). `src/prompify-settings.ts`
+THEME_MODE seeded into `RaStoreCRM.theme` on first visit. Config: `qualifiedLeadStatuses`,
+`hotLeadStatuses`, `newLeadDays` added to defaultConfiguration.ts / ConfigurationContext / CRM.tsx props
+(were hard-coded "warm" / "in-contract" / "hot" / 7); browser tab title follows `title`. Wording: the
+leads page (title, tabs, columns, KPI titles, bulk dialogs with plurals) moved into
+englishCrmMessages.ts `crm.leads`; 140 unused keys removed (auth / sign-up, settings page, import,
+search, contact merge, profile / MCP, sales screens…; 622 → ~430 lines). `.bolt/prompt` updated (theme
+classes, lead settings, crm.leads). Verified: tsc + build; 21-check test twice; Prompify's
+`applyWizardChoices` rewrites theme.css + THEME_MODE (apple light / linear dark); swap test
+(hotLeadStatuses → warm, title → "Prospects", THEME_MODE dark) all took effect, reverted; screenshots
+default light, linear, airbnb dark, phone. Next: Step 4 (wizard files).
+**Step 4 DONE (2026-11-27, local):** `.bolt/wizard/{README, description, colours, style, audience}.md`.
+description.md: signals → defaultConfiguration.ts / englishCrmMessages.ts / sample data, the never-change
+core (data rules, 8 tables, crm-kit, theme, no login / attachments / email), recipes A extra fields,
+B products + quotes, C public lead form (`CustomRoutes noLayout` at `/#/contact-us` creating a contact
+with source "website" + a note), D follow-up reminders via tasks, E reports page, F appointments.
+colours.md: primary = main actions, brand secondary = header / phone bars, accent = active tab +
+underline + trend lines; status / tag colours are data. style.md: crm-kit slot list + per-style
+sections (all 11 styles). audience.md: team (default) / customers + both → recipe C. Checked with
+`wizardGuides` / `applyWizardChoices`: right sections per answer, no fallback, ~15k chars, logic files
+read-only, buttons / cards editable. **All six templates now have steps 1–4.** crm-v2 not pushed yet.
+
+**Wizard wired to all six templates (2026-11-27, local, user: "link all"):** `STARTER_TEMPLATES`
+(app/utils/constants.ts) gained `prompify-crm` (prompifysup-hub/crm), `prompify-warehouse`
+(prompifysup-hub/inventory), `prompify-projects` (prompifysup-hub/projects), `prompify-landing`
+(prompifysup-hub/landing); `VERTICAL_TEMPLATES` maps crm / inventory / projects / helpdesk / appointment /
+landing to them. The wizard (PromptingMultipleChoice.tsx) offers exactly the six: HR App and Knowledge Hub
+removed (options, ARCHETYPE_NOTES, FILL_BLANKS_TEMPLATES), Projects added (option, notes, fill-in
+sentence); labels now "CRM / Sales", "Warehouse / Inventory", "Project Management", "Landing Page".
+`vertical.spec.ts` updated (it still listed hr / knowledge and missed helpdesk). Local image rebuilt;
+app healthy on :5173. Locally nginx (no prompify.com certs) and backup (CRLF in backup-runner.sh on a
+Windows checkout) restart-loop — harmless for local tests. `app/routes/about.tsx` still mentions HR and
+knowledge bases (public copy, left alone).
+
+**Uncommitted in this repo, to ship with the next deploy (user: "local only, push and deploy
+afterwards"):** `server.js` keeps running on unhandled rejections / dropped upstream connections
+(a DeepSeek "Premature close" crashed the whole server, 2026-11-25); `docker-compose.prod.yaml`
+gives `app` `restart: unless-stopped` (it had none, so a crash stayed down); `schema.sql` ordering
+fix (token_usage index and the hash_single_use_tokens_v1 migration ran before their tables, so a
+fresh database stopped after 6 tables); the template theme / wizard code (template-theme.ts,
+template-customize.ts, wizardChoices, buildTemplatePrompt, getTemplates choices). Local-only and
+NOT for deploy as-is: the helpdesk / appointments entries in STARTER_TEMPLATES, VERTICAL_TEMPLATES
+and the wizard's helpdesk option (the final six-option list replaces them).
+
+#### Wizard prompt for templates (2026-11-25: Helpdesk done and confirmed by the user in local Prompify — staff + customer portals generated, theme applied)
+
+**Progress (2026-11-25):** Prompify side done, uncommitted: `app/lib/template-theme.ts` (palette +
+style → theme, brand presets), `app/lib/template-customize.ts` (writes `src/theme.css` and the
+`AUDIENCE` line of `src/prompify-settings.ts` on import), `wizardChoices` store in
+`app/lib/stores/vertical.ts`, `buildTemplatePrompt()` + "Skip — use the style's own colors" in
+`PromptingMultipleChoice.tsx`, `getTemplates(…, choices)` and the priority wording in
+`selectStarterTemplate.ts`, tests in `app/lib/template-theme.spec.ts`. Helpdesk template done
+locally (theme tokens everywhere, public /support pages behind AUDIENCE, new `.bolt/prompt`),
+pushed by the user to `prompifysup-hub/ticketing` (commit 462de51). Local app image rebuilt; the user
+generated a Helpdesk and confirmed it worked. Appointments done locally the same day: theme tokens
+(shadcn names mapped in its tailwind.config.ts; `accent` = shadcn hover, `highlight` = brand accent),
+both modes in theme.css with `THEME_MODE` in prompify-settings.ts (the generator now always writes
+:root + .light + .dark and a --hover / --ring token), and a public /book page (src/booking/) that
+offers free times from WORKING_HOURS minus existing appointments. Not on GitHub yet and not yet in
+STARTER_TEMPLATES / VERTICAL_TEMPLATES. Next: the same treatment for the other four templates
+(theme tokens, built-in public pages behind AUDIENCE, `.bolt/prompt` section), their GitHub repos,
+then the app-type list = the final six.
+
+**Problem, seen in the first local Helpdesk generation.** With a template the AI gets three
+messages (`Chat.client.tsx` ~1021): (1) the wizard prompt, written for building from scratch
+("directory structure, ALL pages, README", colours as "hard requirements", full design-system
+texts, Stripe/OAuth per audience); (2) the template files; (3) the template's `.bolt/prompt`
+("keep the original look", "no login screens") plus "continue with my original request"
+(`selectStarterTemplate.ts` ~233). Message 3 is last and more specific, nothing says which side
+wins, so the wizard choices are often ignored — colours applied only sometimes, the audience answer
+has no effect. Also: the default orange palette is always sent even if untouched, and the first
+generation produced ~63k characters (likely a rewrite, not "the last 15%").
+
+**Decided by the user:**
+- Priority: (1) the user's description, (2) the wizard choices, (3) the template only as the
+  starting point for structure and features. The template's *look* is not kept: the palette and the
+  style answer replace it.
+- **Colours replace the template's colours completely** (not just the primary button).
+- **Style answer restyles the app** following the selected design-system md (Apple = minimal,
+  spacious, premium; Airbnb = rounder, warmer, …). Layout, pages and features stay.
+- **No login for now** (customer-facing parts are public pages); login can come later.
+- **Payments dropped** from the wizard for now.
+
+**Plan:**
+1. *Theme tokens in each template (prep, the bulk of the work).* All colours, corner radius,
+   spacing scale, font and shadows go into one theme file (CSS variables, read by the Tailwind
+   config); replace hardcoded classes (`bg-gray-800`, `bg-blue-600`…) with token classes. Without
+   this a full recolour means editing dozens of files, which is what fails today.
+2. *Prompify computes the theme, not the AI.* From the 3 palette colours plus the brand choice,
+   code derives the full token set (background, surface, border, text, muted, primary, accent,
+   radius, font, density; light or dark from the brand, e.g. Linear/Raycast dark, Apple light) and
+   writes the template's theme file right after import. Colours are then always right; the AI only
+   follows the design md for the finer styling. Two brands: the first sets the tokens.
+3. *Template-mode wizard prompt* (`buildTemplatePrompt()` beside `buildPrompt()`, used when the
+   vertical has a template): description first as the primary spec; choices as a short labelled
+   list; the design md of the chosen brand(s); no from-scratch checklist, no archetype notes, no
+   Stripe/OAuth.
+4. *Template message hands priority back:* end of `selectStarterTemplate.ts` message says the
+   user's description and choices override the template's defaults and points at the template's
+   "Applying the user's choices" section (also fix the "NO NOT EDIT" typo). Remove "keep the
+   original look" lines from each `.bolt/prompt`.
+5. *Audience built into each template, switched by one setting* (`AUDIENCE = 'team' | 'customers' |
+   'both'`): Helpdesk public submit-a-ticket + check-my-ticket pages; CRM public lead form; Appointments
+   public booking page; Projects client status/request page; Warehouse request/stock-availability
+   page; Landing skips the question (always public). No login.
+6. *Colour step:* only send colours the user picked; otherwise a default palette per brand.
+7. *App-type list = the final six* (replace HR / Knowledge Hub, add Projects; fix `vertical.spec.ts`).
+8. *Test per template:* team vs both, two palettes, two brands, one description asking for a missing
+   feature; check description followed, colours applied everywhere, customer pages work, files
+   changed and tokens used.
+
+Order: Helpdesk end to end first (steps 1–6 for it), test in local Prompify, then the other five.
+Prompify code changes for this stay local until the user says otherwise.
 
 ### Smaller items
 

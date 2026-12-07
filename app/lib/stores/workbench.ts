@@ -2,7 +2,13 @@ import { atom, map, type MapStore, type ReadableAtom, type WritableAtom } from '
 import type { AdminSectionId } from '~/components/workbench/AdminPanel';
 import type { EditorDocument, ScrollPosition } from '~/components/editor/codemirror/CodeMirrorEditor';
 import { ActionRunner } from '~/lib/runtime/action-runner';
-import type { ActionCallbackData, ArtifactCallbackData } from '~/lib/runtime/message-parser';
+import {
+  UNWRAPPED_ARTIFACT_PREFIX,
+  type ActionCallbackData,
+  type ArtifactCallbackData,
+} from '~/lib/runtime/message-parser';
+import { trace } from '~/lib/diagnostics/clientTrace';
+import { READ_ONLY_LIST_PATH, readOnlyMatcher } from '~/lib/read-only-files';
 import { webcontainer } from '~/lib/webcontainer';
 import type { ITerminal } from '~/types/terminal';
 import { unreachable } from '~/utils/unreachable';
@@ -89,6 +95,16 @@ export class WorkbenchStore {
 
   addToExecutionQueue(callback: () => Promise<void>) {
     this.#globalExecutionQueue = this.#globalExecutionQueue.then(() => callback());
+  }
+
+  /** Resolves once every queued action (file writes, installs) has run, including ones queued meanwhile. */
+  async whenActionsIdle(): Promise<void> {
+    let queue: Promise<void>;
+
+    do {
+      queue = this.#globalExecutionQueue;
+      await queue.catch(() => undefined);
+    } while (queue !== this.#globalExecutionQueue);
   }
 
   get previews() {
@@ -580,6 +596,17 @@ export class WorkbenchStore {
     }
 
     /*
+     * Actions written without a <boltArtifact> wrapper were shown as text and never run before
+     * the parser understood them. When an old chat is reopened, do not run them now: an `rm`,
+     * a table seed or a file write the user never had would suddenly happen. Replies made since
+     * did run, and the codebase snapshot already holds their files.
+     */
+    if (this.#reloadedMessages.has(messageId) && data.artifactId.startsWith(UNWRAPPED_ARTIFACT_PREFIX)) {
+      artifact.runner.actions.setKey(data.actionId, { ...action, status: 'complete', executed: true });
+      return;
+    }
+
+    /*
      * Day 9b — files already came from the snapshot mount; skip replaying historical FILE
      * writes so we don't overwrite the restore with slow per-file re-writes. Only file actions
      * from reloaded (historical) messages are skipped — shell/start actions still replay so the
@@ -593,6 +620,24 @@ export class WorkbenchStore {
     if (data.action.type === 'file') {
       const wc = await webcontainer;
       const fullPath = path.join(wc.workdir, data.action.filePath);
+
+      /*
+       * The template marks some files read-only (.bolt/ignore, see read-only-files.ts). The prompt
+       * says so, but the AI still rewrote them — often from memory, breaking the app. Refuse an
+       * AI write that would OVERWRITE one; creating it (the template import itself) is allowed,
+       * and the user can still edit these files by hand in the editor.
+       */
+      const files = this.files.get();
+      const isReadOnly = readOnlyMatcher(
+        (files[path.join(wc.workdir, READ_ONLY_LIST_PATH)] as { content?: string } | undefined)?.content
+      );
+
+      if (files[fullPath]?.type === 'file' && isReadOnly(data.action.filePath)) {
+        artifact.runner.actions.setKey(data.actionId, { ...action, status: 'complete', executed: true });
+        trace('read-only', `kept ${data.action.filePath} (the AI tried to rewrite a read-only file)`);
+
+        return;
+      }
 
       if (this.selectedFile.value !== fullPath) {
         this.setSelectedFile(fullPath);

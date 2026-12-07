@@ -1622,6 +1622,137 @@ export async function saveChatPostgres(userId: string, chatData: any, companyId?
   }
 }
 
+/**
+ * Stores the AI's reply to a prompt on the server, unless the browser already saved it.
+ *
+ * Saving used to happen only in the browser, so a reply was lost whenever the builder tab could not
+ * save at the end: a tab the browser had put to sleep during a 20-minute generation, a tab closed
+ * early, an expired session. The server holds the full text when the model finishes, so it keeps it.
+ *
+ * The browser's copy is better (it has the message ids and annotations the UI uses), so it always
+ * wins: the reply is written only when the stored chat still ends with the prompt, or with a shorter,
+ * partial copy of this reply that the browser saved mid-stream. The `server-recovered` annotation
+ * tells the browser to run the reply's file actions when the chat is opened again, since its saved
+ * file snapshot predates them.
+ */
+export async function saveReplyIfMissingPostgres(
+  chatId: string,
+  userId: string,
+  promptMessageId: string,
+  reply: string
+): Promise<'saved' | 'kept'> {
+  const pool = getPostgresPool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const { rows } = await client.query(`SELECT messages FROM chats WHERE id = $1 AND user_id = $2 FOR UPDATE`, [
+      chatId,
+      userId,
+    ]);
+    const messages: any[] | undefined = rows[0]?.messages;
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+      await client.query('ROLLBACK');
+      return 'kept';
+    }
+
+    // The browser's copy also carries the model's reasoning, which the server's text does not; ignore it.
+    const contentLength = (m: any) =>
+      (typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? '')).replace(
+        /<div class="__boltThought__">[\s\S]*?<\/div>/g,
+        ''
+      ).length;
+    const last = messages[messages.length - 1];
+    const beforeLast = messages[messages.length - 2];
+    const recovered = {
+      id: `server-${promptMessageId}`,
+      role: 'assistant',
+      content: reply,
+      createdAt: new Date().toISOString(),
+      annotations: ['server-recovered'],
+    };
+    let next: any[] | null = null;
+
+    if (last?.id === promptMessageId) {
+      next = [...messages, recovered];
+    } else if (beforeLast?.id === promptMessageId && last?.role === 'assistant' && contentLength(last) < reply.length) {
+      next = [...messages.slice(0, -1), { ...recovered, id: last.id || recovered.id }];
+    }
+
+    if (!next) {
+      await client.query('ROLLBACK');
+      return 'kept';
+    }
+
+    await client.query(
+      `UPDATE chats SET messages = $3, updated_at = CURRENT_TIMESTAMP, last_activity = CURRENT_TIMESTAMP
+       WHERE id = $1 AND user_id = $2`,
+      [
+        chatId,
+        userId,
+        JSON.stringify(next, (_key, value) => (typeof value === 'string' ? value.replace(/\u0000/g, '') : value)),
+      ]
+    );
+    await client.query('COMMIT');
+
+    return 'saved';
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/*
+ * The gallery-picture table is ensured on first use rather than trusted to schema.sql alone: on
+ * prod createPostgresTables() is known to stop partway (see the Day 20 note further down), and the
+ * project listing joins this table, so a missing table would empty everyone's project list.
+ */
+let thumbnailTableReady: Promise<void> | null = null;
+
+function ensureThumbnailTable(): Promise<void> {
+  if (!thumbnailTableReady) {
+    thumbnailTableReady = getPostgresPool()
+      .query(
+        `CREATE TABLE IF NOT EXISTS chat_thumbnails (
+           chat_id TEXT PRIMARY KEY,
+           image BYTEA NOT NULL,
+           updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+           FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+         )`
+      )
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        thumbnailTableReady = null;
+        throw error;
+      });
+  }
+
+  return thumbnailTableReady;
+}
+
+/** Stores (or replaces) the gallery picture of a chat's app. Access is checked by the caller. */
+export async function saveChatThumbnailPostgres(chatId: string, image: Buffer): Promise<void> {
+  await ensureThumbnailTable();
+  await getPostgresPool().query(
+    `INSERT INTO chat_thumbnails (chat_id, image, updated_at) VALUES ($1, $2, CURRENT_TIMESTAMP)
+     ON CONFLICT (chat_id) DO UPDATE SET image = EXCLUDED.image, updated_at = CURRENT_TIMESTAMP`,
+    [chatId, image]
+  );
+}
+
+/** The gallery picture of a chat's app, or null when none was taken. Access is checked by the caller. */
+export async function getChatThumbnailPostgres(chatId: string): Promise<Buffer | null> {
+  await ensureThumbnailTable();
+
+  const { rows } = await getPostgresPool().query(`SELECT image FROM chat_thumbnails WHERE chat_id = $1`, [chatId]);
+
+  return rows[0]?.image ?? null;
+}
+
 /** Sync prompts table from chat messages - one row per user prompt with account + chat */
 async function syncPromptsFromChatMessagesPostgres(
   client: PoolClient,
@@ -1743,8 +1874,22 @@ export async function getChatsByUserPostgres(
    * the query fast. The sidebar only renders id/url_id/description/updated_at.
    * Messages are fetched lazily when a chat is opened (via useChatHistory.loadChat).
    */
+  /*
+   * Plus when the gallery picture was taken (null = none), so tiles only request pictures that
+   * exist. If the picture table cannot be ensured, the column is null rather than the listing failing.
+   */
+  const thumbnails = await ensureThumbnailTable().then(
+    () => true,
+    (error: unknown) => {
+      console.error('chat_thumbnails unavailable:', error);
+      return false;
+    }
+  );
   const SELECT_COLS =
-    'c.id, c.user_id, c.project_id, c.url_id, c.description, c.metadata, c.created_at, c.updated_at, c.last_activity, c.is_archived';
+    'c.id, c.user_id, c.project_id, c.url_id, c.description, c.metadata, c.created_at, c.updated_at, c.last_activity, c.is_archived, ' +
+    (thumbnails
+      ? '(SELECT t.updated_at FROM chat_thumbnails t WHERE t.chat_id = c.id) AS thumbnail_at'
+      : 'NULL AS thumbnail_at');
 
   const rowMapper = (row: any) => ({
     ...row,

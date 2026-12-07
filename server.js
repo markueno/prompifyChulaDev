@@ -206,6 +206,30 @@ server.listen(port, '0.0.0.0', () => {
   console.log(`🔐 Auth disabled: ${process.env.AUTH_DISABLED}`);
 });
 
+/*
+ * A dropped upstream connection must not take the whole server down. When an AI provider closes a
+ * streaming response early, @remix-run/web-fetch rejects a promise nobody awaits
+ * ("Error: Premature close", ERR_STREAM_PREMATURE_CLOSE), and Node's default turns an unhandled
+ * rejection into a crash — which ended every user's session, not just the one generation
+ * (seen locally 2026-11-25 with DeepSeek). Each request is independent, so log and keep serving.
+ * A genuinely unknown synchronous exception still exits, so Docker restarts a clean process.
+ */
+const CONNECTION_ERRORS = new Set(['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET']);
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection (server kept running):', reason);
+});
+
+process.on('uncaughtException', (error) => {
+  if (error && CONNECTION_ERRORS.has(error.code)) {
+    console.error(`Connection closed early (${error.code}); server kept running:`, error.message);
+    return;
+  }
+
+  console.error('Uncaught exception, exiting so the container restarts:', error);
+  process.exit(1);
+});
+
 // Graceful shutdown
 process.on('SIGTERM', () => {
   console.log('SIGTERM received, shutting down gracefully');

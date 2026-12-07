@@ -3,6 +3,7 @@ import { useStore } from '@nanostores/react';
 import { IconButton } from '~/components/ui/IconButton';
 import { workbenchStore } from '~/lib/stores/workbench';
 import { addError, parseFileAndLine, resolveBySource } from '~/lib/stores/errors';
+import { watchPreviewThumbnails } from '~/lib/previewThumbnail';
 import { PortDropdown } from './PortDropdown';
 import { ScreenshotSelector } from './ScreenshotSelector';
 
@@ -138,6 +139,15 @@ export const Preview = memo(() => {
       window.removeEventListener('message', handleMessage);
     };
   }, []);
+
+  // The picture of the app on its project tile in the gallery (see previewThumbnail.ts).
+  const hasPreview = Boolean(activePreview);
+
+  useEffect(() => {
+    const frame = iframeRef.current;
+
+    return frame ? watchPreviewThumbnails(frame) : undefined;
+  }, [hasPreview]);
 
   useEffect(() => {
     if (!activePreview) {
@@ -504,7 +514,14 @@ export const Preview = memo(() => {
                 className="border-none w-full h-full bg-bolt-elements-background-depth-1"
                 src={iframeUrl}
                 sandbox="allow-scripts allow-forms allow-popups allow-modals allow-storage-access-by-user-activation allow-same-origin"
-                allow="cross-origin-isolated"
+                /*
+                 * The preview (public *.webcontainer-api.io origin) calls Prompify's data API. When
+                 * Prompify itself runs on localhost, Chrome / Edge "Local Network Access" blocks that
+                 * call unless the frame is allowed to ask for it — the generated app then never got
+                 * its data. Both the original and the newer split permission names are listed;
+                 * browsers ignore names they do not know.
+                 */
+                allow="cross-origin-isolated; local-network-access; local-network; loopback-network"
               />
               <ScreenshotSelector
                 isSelectionMode={isSelectionMode}

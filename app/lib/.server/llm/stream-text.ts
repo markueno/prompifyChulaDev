@@ -11,6 +11,7 @@ import { createScopedLogger } from '~/utils/logger';
 import { createFilesContext, extractPropertiesFromMessage } from './utils';
 import { getFilePaths } from './select-context';
 import { getSchemaContext } from '~/lib/data-provision.server';
+import { projectRelativePath, READ_ONLY_LIST_PATH, readOnlyMatcher } from '~/lib/read-only-files';
 
 export type Messages = Message[];
 
@@ -133,18 +134,45 @@ export async function streamText(props: {
     const codeContext = createFilesContext(contextFiles, true);
     const filePaths = getFilePaths(files);
 
+    /*
+     * Name the files whose content was NOT given, so the model knows exactly which ones it must not
+     * rewrite from memory (see the file-editing rules in the system prompt).
+     */
+    const relative = (path: string) => path.replace(/^\/home\/project-[^\/]+\//, '').replace(/^\//, '');
+    const given = new Set(Object.keys(contextFiles).map(relative));
+    const notGiven = filePaths.map(relative).filter(path => !given.has(path));
+
+    // The template's read-only files (read-only-files.ts); the builder discards writes to them.
+    const listEntry = Object.entries(files).find(([path]) => projectRelativePath(path) === READ_ONLY_LIST_PATH)?.[1];
+    const isReadOnly = readOnlyMatcher(listEntry?.type === 'file' ? listEntry.content : undefined);
+    const readOnly = filePaths.map(relative).filter(path => path !== READ_ONLY_LIST_PATH && isReadOnly(path));
+
     systemPrompt = `${systemPrompt}
 Below are all the files present in the project:
 ---
 ${filePaths.join('\n')}
 ---
 
-Below is the artifact containing the context loaded into context buffer for you to have knowledge of and might need changes to fullfill current user request.
+Below is the artifact containing the CURRENT content of the project's files (the context buffer). Each file in it is exactly what is on disk now.
 CONTEXT BUFFER:
 ---
 ${codeContext}
 ---
-`;
+${
+  notGiven.length > 0
+    ? `
+Files whose content is NOT in the context buffer (you have not seen them; do not rewrite them from memory):
+${notGiven.join('\n')}
+`
+    : ''
+}${
+      readOnly.length > 0
+        ? `
+READ-ONLY files (part of the template's stable core). Never write them: Prompify discards any write to them. To change behaviour, create a new file or change the files that use them:
+${readOnly.join('\n')}
+`
+        : ''
+    }`;
 
     if (summary) {
       systemPrompt = `${systemPrompt}

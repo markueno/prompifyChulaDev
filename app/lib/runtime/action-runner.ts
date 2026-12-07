@@ -10,6 +10,7 @@ import type { PreviewsStore } from '~/lib/stores/previews';
 import { chatId } from '~/lib/persistence';
 import { bumpDataProxyVersion } from '~/lib/stores/data-version';
 import { trace, traceStart } from '~/lib/diagnostics/clientTrace';
+import { isPointlessShellCommand } from './shell-commands';
 
 const logger = createScopedLogger('ActionRunner');
 
@@ -175,6 +176,18 @@ export class ActionRunner {
     try {
       switch (action.type) {
         case 'shell': {
+          /*
+           * The AI cannot see what a command prints, so build / type-check runs and look-around
+           * commands (grep, ls, cat, curl…) achieve nothing. They are not harmless either: every
+           * shell action first stops whatever runs in the terminal, which is the dev server, so the
+           * preview went down for nothing. Prompify runs its own build check after each reply
+           * (build-check.ts) and reports real errors back to the AI.
+           */
+          if (isPointlessShellCommand(action.content)) {
+            logger.debug(`[shell] skipped (output is never seen): ${action.content}`);
+            break;
+          }
+
           this.#hadProductiveAction = true;
           await this.#runShellAction(action);
           break;
@@ -548,6 +561,24 @@ export class ActionRunner {
     });
     logger.debug(`${action.type} Shell Response: [exit code:${resp?.exitCode}]`);
 
+    /*
+     * 130 = stopped with Ctrl+C. A dev server only ends that way when something stopped it on
+     * purpose — the next command (executeCommand always interrupts first), a restart, or the user
+     * in the terminal. Reporting it as "Failed To Start Application" sent the auto-fix to the AI
+     * with a log that showed `VITE ready` followed by ^C, and the AI rewrote working files looking
+     * for a bug that was not there (seen after a dev server had run fine for an hour).
+     */
+    if (resp?.exitCode === 130) {
+      logger.debug('[start] dev server was stopped (Ctrl+C), not a start failure');
+
+      // Prompify's own interruptions call the abort callback above; an outside kill does not.
+      if (!action.abortSignal.aborted) {
+        this.#restartDevServerIfDied(action.content);
+      }
+
+      return resp;
+    }
+
     if (resp?.exitCode != 0) {
       throw new ActionCommandError('Failed To Start Application', resp?.output || 'No Output Available');
     }
@@ -835,15 +866,75 @@ export class ActionRunner {
         return;
       }
 
+      let interrupted = false;
       const resp = await shell.executeCommand(this.runnerId.get(), 'npm run dev', () => {
+        interrupted = true;
         logger.debug('[auto-start] Aborted');
       });
 
-      if (resp?.exitCode !== 0) {
+      if (resp?.exitCode === 130 && !interrupted) {
+        this.#restartDevServerIfDied('npm run dev');
+      } else if (resp?.exitCode !== 0) {
         logger.warn(`[auto-start] npm run dev exited with code ${resp?.exitCode}`);
       }
     } catch (error) {
       logger.warn('Auto-start dev server failed:', error);
+    }
+  }
+
+  /** When the dev server was restarted after dying on its own, for the rate limit below. */
+  #devServerRestarts: number[] = [];
+
+  /*
+   * Browsers put a background tab to sleep (Edge "sleeping tabs", Chrome tab freezing). When the
+   * tab wakes up, the dev server inside the WebContainer has been killed (exit 130, `^C` in the
+   * log) and nothing started it again: the preview stayed blank / white until the user asked the
+   * AI, whose diagnostic shell commands then interrupted every restart. Seen on 2026-11-30 a few
+   * seconds after the tab became visible again, both times after ~15 minutes in the background.
+   *
+   * Only called when Prompify did not stop the server itself (every executeCommand calls the
+   * running command's abort callback before sending Ctrl+C). At most 3 restarts per 10 minutes so
+   * a server that keeps dying is not restarted forever.
+   */
+  #restartDevServerIfDied(command: string) {
+    const now = Date.now();
+    this.#devServerRestarts = this.#devServerRestarts.filter(t => now - t < 10 * 60_000);
+
+    if (this.#devServerRestarts.length >= 3) {
+      logger.warn('[dev-server] died again — not restarting (3 restarts in 10 minutes)');
+      trace('dev-server-restart', 'limit reached');
+
+      return;
+    }
+
+    this.#devServerRestarts.push(now);
+    trace('dev-server-restart', command.trim().slice(0, 80));
+    setTimeout(
+      () => void this.#runDevServer(command).catch(err => logger.warn('dev server restart failed', err)),
+      1000
+    );
+  }
+
+  async #runDevServer(command: string) {
+    const shell = this.#shellTerminal();
+    await shell.ready();
+
+    if (!shell || !shell.terminal || !shell.process) {
+      return;
+    }
+
+    // Something else started in the meantime (a new command, the next start action): leave it alone.
+    if (shell.executionState.get()?.active || (this.#previewsStore?.previews.get().length ?? 0) > 0) {
+      return;
+    }
+
+    let interrupted = false;
+    const resp = await shell.executeCommand(this.runnerId.get(), command, () => {
+      interrupted = true;
+    });
+
+    if (resp?.exitCode === 130 && !interrupted) {
+      this.#restartDevServerIfDied(command);
     }
   }
 }

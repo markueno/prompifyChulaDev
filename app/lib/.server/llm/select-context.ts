@@ -4,7 +4,7 @@ import type { IProviderSetting } from '~/types/model';
 import { IGNORE_PATTERNS, type FileMap } from './constants';
 import { DEFAULT_MODEL } from '~/utils/constants';
 import { DEFAULT_PROVIDER, PROVIDER_LIST } from '~/utils/constants.server';
-import { createFilesContext, extractCurrentContext, extractPropertiesFromMessage, simplifyBoltActions } from './utils';
+import { extractCurrentContext, extractPropertiesFromMessage, simplifyBoltActions } from './utils';
 import { createScopedLogger } from '~/utils/logger';
 import { LLMManager } from '~/lib/modules/llm/manager';
 
@@ -12,6 +12,80 @@ import { LLMManager } from '~/lib/modules/llm/manager';
 
 const ig = ignore().add(IGNORE_PATTERNS);
 const logger = createScopedLogger('select-context');
+
+/*
+ * How much of the project's code the AI is given, in characters (~4 per token, so ~50k tokens).
+ *
+ * This used to be 5 files chosen by a pre-pass. A template app has 80+ files, so most changes
+ * touched files the AI had never seen; it rewrote them from memory and broke the app (removed
+ * exports other files import, changed component props). Now the whole project goes in when it
+ * fits (Helpdesk, Appointments, Landing and Warehouse do; Projects and CRM are larger); larger
+ * projects get the pre-pass's picks first and as many other files as still fit.
+ */
+export const CODE_CONTEXT_BUDGET_CHARS = 200_000;
+
+/*
+ * Not code the AI needs to read: assets, licences, source maps, docs, and the template's .bolt/
+ * notes (the template instructions already reach the AI in the prompt). node_modules, lock files
+ * and build output are in IGNORE_PATTERNS.
+ */
+const NOT_CONTEXT =
+  /\.(png|jpe?g|gif|webp|ico|svg|woff2?|ttf|otf|eot|mp3|mp4|webm|pdf|zip|map|md)$|(^|\/)(LICENSE|LICENCE)(\.\w+)?$|^\.bolt\//i;
+
+const relativePathOf = (path: string) => path.replace(/^\/home\/project-[^\/]+\//, '').replace(/^\//, '');
+
+/** The project's readable code files, keyed by relative path. */
+function codeFiles(files: FileMap): Map<string, string> {
+  const result = new Map<string, string>();
+
+  for (const path of getFilePaths(files)) {
+    const dirent = files[path];
+    const rel = relativePathOf(path);
+
+    if (dirent?.type !== 'file' || dirent.isBinary || NOT_CONTEXT.test(rel)) {
+      continue;
+    }
+
+    result.set(rel, dirent.content);
+  }
+
+  return result;
+}
+
+/**
+ * Fills the budget: the given files first (in order, skipping any that no longer fit), then the
+ * rest smallest-first, so as many files as possible are seen in full.
+ */
+function fillBudget(code: Map<string, string>, first: string[]): FileMap {
+  const chosen: FileMap = {};
+  let used = 0;
+  const rest = [...code.keys()]
+    .filter(p => !first.includes(p))
+    .sort((a, b) => code.get(a)!.length - code.get(b)!.length);
+
+  for (const rel of [...first.filter(p => code.has(p)), ...rest]) {
+    const content = code.get(rel)!;
+
+    if (used + content.length > CODE_CONTEXT_BUDGET_CHARS) {
+      continue;
+    }
+
+    used += content.length;
+    chosen[rel] = { type: 'file', content, isBinary: false };
+  }
+
+  /*
+   * Hand the files over in path order, not priority order. The model does not care, but DeepSeek
+   * bills a request's leading part at a fraction of the price when it repeats the previous
+   * request's start (prompt cache). With a fixed order, every file up to the first changed one is
+   * that repeated start; with priority order the picks moved to the front on every message.
+   */
+  return Object.fromEntries(
+    Object.keys(chosen)
+      .sort()
+      .map(rel => [rel, chosen[rel]])
+  );
+}
 
 export async function selectContext(props: {
   messages: Message[];
@@ -90,6 +164,15 @@ export async function selectContext(props: {
     }
   }
 
+  const code = codeFiles(files || {});
+  const totalChars = [...code.values()].reduce((sum, content) => sum + content.length, 0);
+
+  // The whole project fits: give the AI all of it, and skip the file-picking call entirely.
+  if (totalChars <= CODE_CONTEXT_BUDGET_CHARS) {
+    logger.info(`Total files: ${code.size} (whole project, ${totalChars} chars)`);
+    return fillBudget(code, []);
+  }
+
   const { codeContext } = extractCurrentContext(processedMessages);
 
   let filePaths = getFilePaths(files || {});
@@ -118,7 +201,12 @@ export async function selectContext(props: {
         currrentFiles.push(relativePath);
       }
     });
-    context = createFilesContext(contextFiles);
+    /*
+     * Names only. This call just picks files; sending the previous context's full content (up to
+     * CODE_CONTEXT_BUDGET_CHARS, ~50k tokens) on every message of a large project paid for the
+     * whole code twice per message.
+     */
+    context = currrentFiles.map(path => `- ${path}`).join('\n');
   }
 
   const summaryText = `Here is the summary of the chat till now: ${summary}`;
@@ -144,7 +232,7 @@ export async function selectContext(props: {
         ${filePaths.map(path => `- ${path}`).join('\n')}
         ---
 
-        You have following code loaded in the context buffer that you can refer to:
+        These files were in the context buffer for the previous message (names only):
 
         CURRENT CONTEXT BUFFER
         ---
@@ -178,10 +266,8 @@ export async function selectContext(props: {
         CRITICAL RULES:
         * Only include relevant files in the context buffer.
         * context buffer should not include any file that is not in the list of files above.
-        * context buffer is extremlly expensive, so only include files that are absolutely necessary.
+        * Include every file the change will touch, and the files those depend on, most relevant first.
         * If no changes are needed, you can leave the response empty updateContextBuffer tag.
-        * Only 5 files can be placed in the context buffer at a time.
-        * if the buffer is full, you need to exclude files that is not needed and include files that is relevent.
 
         `,
     model: provider.getModelInstance({
@@ -208,49 +294,16 @@ export async function selectContext(props: {
       .match(/<excludeFile path="(.*?)"/gm)
       ?.map(x => x.replace('<excludeFile path="', '').replace('"', '')) || [];
 
-  const filteredFiles: FileMap = {};
-  excludeFiles.forEach(path => {
-    delete contextFiles[path];
-  });
-  includeFiles.forEach(path => {
-    let fullPath = path;
-
-    if (!path.match(/^\/home\/project-[^\/]+\//)) {
-      /*
-       * Handle dynamic workdir paths - we need to construct the full path
-       * Since we don't know the exact workdir here, we'll use a pattern that matches
-       */
-      const workdirPattern = /^\/home\/project-[^\/]+\//;
-      const existingPath = Object.keys(files).find(p => workdirPattern.test(p));
-
-      if (existingPath) {
-        const workdir = existingPath.match(workdirPattern)?.[0];
-        fullPath = workdir ? `${workdir}${path}` : path;
-      } else {
-        fullPath = path;
-      }
-    }
-
-    if (!filePaths.includes(fullPath)) {
-      logger.error(`File ${path} is not in the list of files above.`);
-      return;
-
-      // throw new Error(`File ${path} is not in the list of files above.`);
-    }
-
-    if (currrentFiles.includes(path)) {
-      return;
-    }
-
-    filteredFiles[path] = files[fullPath];
-  });
+  const picked = includeFiles.map(relativePathOf).filter(p => !excludeFiles.map(relativePathOf).includes(p));
+  const kept = currrentFiles.filter(p => !excludeFiles.map(relativePathOf).includes(p));
+  const filteredFiles = fillBudget(code, [...new Set([...picked, ...kept])]);
 
   if (onFinish) {
     onFinish(resp);
   }
 
   const totalFiles = Object.keys(filteredFiles).length;
-  logger.info(`Total files: ${totalFiles}`);
+  logger.info(`Total files: ${totalFiles} of ${code.size} (project is ${totalChars} chars, over the budget)`);
 
   if (totalFiles == 0) {
     throw new Error(`Bolt failed to select files`);

@@ -106,7 +106,7 @@ const FAQS = [
   },
   {
     q: 'What kind of apps can I build?',
-    a: 'Internal business tools: CRMs, inventory and stock systems, HR and leave tracking, booking and scheduling, and knowledge bases.',
+    a: 'Business apps: CRMs and sales pipelines, warehouse and inventory systems, project boards, helpdesks, booking and scheduling apps, and landing pages. Each starts from a finished template that Prompify adapts to your business.',
   },
 ];
 

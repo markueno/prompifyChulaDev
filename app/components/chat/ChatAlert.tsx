@@ -1,11 +1,10 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import type { ActionAlert } from '~/types/actions';
 import { classNames } from '~/utils/classNames';
 
 const AUTO_FIX_STORAGE_KEY = 'prompify-auto-fix-errors';
 const AUTO_FIX_CONSECUTIVE_KEY = 'prompify-auto-fix-consecutive-count';
-const AUTO_FIX_CONSECUTIVE_LIMIT = 2; // Stop before 3rd: allow 2 consecutive auto-fixes
 
 interface Props {
   alert: ActionAlert;
@@ -15,7 +14,6 @@ interface Props {
 
 export default function ChatAlert({ alert, clearAlert, postMessage }: Props) {
   const { title: alertTitle, description, content, source } = alert;
-  const autoPromptedSignatureRef = useRef<string | null>(null);
 
   const [autoFixEnabled, setAutoFixEnabled] = useState(() => {
     if (typeof window === 'undefined') {
@@ -54,41 +52,12 @@ export default function ChatAlert({ alert, clearAlert, postMessage }: Props) {
     sessionStorage.removeItem(consecutiveScopeKey);
   };
 
-  // Auto-prompt to LLM when error appears and auto-fix is enabled (stop after 3 consecutive)
-  useEffect(() => {
-    if (!autoFixEnabled || !content || typeof window === 'undefined') {
-      return;
-    }
-
-    const signature = `${source ?? 'unknown'}::${description ?? ''}::${content}`;
-
-    if (autoPromptedSignatureRef.current === signature) {
-      return undefined;
-    }
-
-    const count = parseInt(sessionStorage.getItem(consecutiveScopeKey) ?? '0', 10);
-
-    if (count >= AUTO_FIX_CONSECUTIVE_LIMIT) {
-      return;
-    }
-
-    const timer = setTimeout(() => {
-      const currentCount = parseInt(sessionStorage.getItem(consecutiveScopeKey) ?? '0', 10);
-
-      if (currentCount >= AUTO_FIX_CONSECUTIVE_LIMIT) {
-        return;
-      }
-
-      sessionStorage.setItem(consecutiveScopeKey, String(currentCount + 1));
-      autoPromptedSignatureRef.current = signature;
-
-      postMessage(
-        `*Fix this ${isPreview ? 'preview' : 'terminal'} error*\n\`\`\`${isPreview ? 'js' : 'sh'}\n${content}\n\`\`\`\n`
-      );
-    }, 1500);
-
-    return () => clearTimeout(timer);
-  }, [autoFixEnabled, consecutiveScopeKey, content, description, isPreview, postMessage, source]);
+  /*
+   * The automatic fix request is sent by Chat.client.tsx (it waits while the AI is answering and
+   * stops after 2 attempts). This component used to send its own copy of the same request as well,
+   * with a separate counter, so one error produced up to 4 fix runs of ~1 minute each. Only the
+   * on/off switch lives here now; Chat.client.tsx reads it from localStorage (AUTO_FIX_STORAGE_KEY).
+   */
 
   const toggleAutoFix = () => {
     const next = !autoFixEnabled;

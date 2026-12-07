@@ -8,6 +8,13 @@ const ARTIFACT_TAG_CLOSE = '</boltArtifact>';
 const ARTIFACT_ACTION_TAG_OPEN = '<boltAction';
 const ARTIFACT_ACTION_TAG_CLOSE = '</boltAction>';
 
+/*
+ * Id prefix of the artifacts opened for actions written without a <boltArtifact> (see
+ * MessageState.artifactEnd). Saved replies from before these were understood contain such actions
+ * that never ran, so the workbench does not run them when an old chat is reopened.
+ */
+export const UNWRAPPED_ARTIFACT_PREFIX = 'unwrapped:';
+
 const logger = createScopedLogger('MessageParser');
 
 export interface ArtifactCallbackData extends BoltArtifactData {
@@ -50,6 +57,16 @@ interface MessageState {
   currentArtifact?: BoltArtifactData;
   currentAction: BoltActionData;
   actionId: number;
+
+  /*
+   * How the current artifact ends. Models sometimes skip <boltArtifact> and write
+   * <boltAction id=".." title=".."> as the wrapper ('wrapper': ends at its </boltAction>), or a bare
+   * <boltAction type=".."> with no wrapper at all ('single': ends with that one action). Without
+   * this those actions were shown as text and never ran.
+   */
+  artifactEnd?: 'tag' | 'wrapper' | 'single';
+  artifactShown?: boolean;
+  syntheticArtifacts?: number;
 }
 
 function cleanoutMarkdownSyntax(content: string) {
@@ -73,7 +90,13 @@ export class StreamingMessageParser {
 
   constructor(private _options: StreamingMessageParserOptions = {}) {}
 
-  parse(messageId: string, input: string) {
+  /**
+   * `fromAssistant`: only the AI's replies get the lenient handling of actions written without a
+   * <boltArtifact>. A user message can legitimately contain such text (the wizard prompt tells the
+   * AI to "create them in ONE <boltAction type="data">"); parsing that as an action hid the rest of
+   * the message and named the project after the placeholder card.
+   */
+  parse(messageId: string, input: string, fromAssistant = false) {
     let state = this.#messages.get(messageId);
 
     if (!state) {
@@ -140,6 +163,13 @@ export class StreamingMessageParser {
             state.currentAction = { content: '' };
 
             i = closeIndex + ARTIFACT_ACTION_TAG_CLOSE.length;
+
+            if (state.artifactEnd === 'single') {
+              this._options.callbacks?.onArtifactClose?.({ messageId, ...currentArtifact });
+              state.insideArtifact = false;
+              state.currentArtifact = undefined;
+              state.artifactEnd = undefined;
+            }
           } else {
             if ('type' in currentAction && currentAction.type === 'file') {
               let content = input.slice(i);
@@ -165,12 +195,23 @@ export class StreamingMessageParser {
           }
         } else {
           const actionOpenIndex = input.indexOf(ARTIFACT_ACTION_TAG_OPEN, i);
-          const artifactCloseIndex = input.indexOf(ARTIFACT_TAG_CLOSE, i);
+          const closeTag = state.artifactEnd === 'wrapper' ? ARTIFACT_ACTION_TAG_CLOSE : ARTIFACT_TAG_CLOSE;
+          const artifactCloseIndex = input.indexOf(closeTag, i);
 
           if (actionOpenIndex !== -1 && (artifactCloseIndex === -1 || actionOpenIndex < artifactCloseIndex)) {
             const actionEndIndex = input.indexOf('>', actionOpenIndex);
 
-            if (actionEndIndex !== -1) {
+            if (
+              actionEndIndex !== -1 &&
+              !this.#extractAttribute(input.slice(actionOpenIndex, actionEndIndex + 1), 'type')
+            ) {
+              /*
+               * A <boltAction id title> wrapper inside an artifact (the model forgot to close the
+               * previous wrapper, or wrapped inside a real <boltArtifact>): skip its tag. Parsing it
+               * as an action would swallow the real action that follows.
+               */
+              i = actionEndIndex + 1;
+            } else if (actionEndIndex !== -1) {
               state.insideAction = true;
 
               state.currentAction = this.#parseActionTag(input, actionOpenIndex, actionEndIndex);
@@ -191,12 +232,55 @@ export class StreamingMessageParser {
 
             state.insideArtifact = false;
             state.currentArtifact = undefined;
+            state.artifactEnd = undefined;
 
-            i = artifactCloseIndex + ARTIFACT_TAG_CLOSE.length;
+            i = artifactCloseIndex + closeTag.length;
           } else {
             break;
           }
         }
+      } else if (fromAssistant && input.startsWith('<boltAc', i)) {
+        // A <boltAction> outside any <boltArtifact>: open an artifact for it (see MessageState.artifactEnd).
+        const nameEnd = i + ARTIFACT_ACTION_TAG_OPEN.length;
+
+        if (nameEnd >= input.length && ARTIFACT_ACTION_TAG_OPEN.startsWith(input.slice(i))) {
+          break; // the tag is still streaming in
+        }
+
+        if (!input.startsWith(ARTIFACT_ACTION_TAG_OPEN, i) || !/[\s>]/.test(input[nameEnd] ?? '')) {
+          output += input[i];
+          i++;
+          continue;
+        }
+
+        const tagEnd = input.indexOf('>', i);
+
+        if (tagEnd === -1) {
+          break;
+        }
+
+        const tag = input.slice(i, tagEnd + 1);
+        const isWrapper = !this.#extractAttribute(tag, 'type');
+        const artifactNumber = (state.syntheticArtifacts = (state.syntheticArtifacts ?? 0) + 1);
+        const currentArtifact = {
+          id: `${UNWRAPPED_ARTIFACT_PREFIX}${(isWrapper && this.#extractAttribute(tag, 'id')) || `${messageId}-${artifactNumber}`}`,
+          title: (isWrapper && this.#extractAttribute(tag, 'title')) || 'Changes',
+          type: undefined,
+        } satisfies BoltArtifactData;
+
+        state.insideArtifact = true;
+        state.currentArtifact = currentArtifact;
+        state.artifactEnd = isWrapper ? 'wrapper' : 'single';
+        this._options.callbacks?.onArtifactOpen?.({ messageId, ...currentArtifact });
+
+        // One card per message is enough: the card lists every action of the message.
+        if (!state.artifactShown) {
+          state.artifactShown = true;
+          output += (this._options.artifactElement ?? createArtifactElement)({ messageId });
+        }
+
+        // A wrapper's own tag is consumed; a bare action's tag is parsed as the artifact's first action.
+        i = isWrapper ? tagEnd + 1 : i;
       } else if (input[i] === '<' && input[i + 1] !== '/') {
         let j = i;
         let potentialTag = '';
@@ -244,7 +328,11 @@ export class StreamingMessageParser {
 
               const artifactFactory = this._options.artifactElement ?? createArtifactElement;
 
-              output += artifactFactory({ messageId });
+              // Every card of a message shows the same (whole-message) artifact, so show one.
+              if (!state.artifactShown) {
+                state.artifactShown = true;
+                output += artifactFactory({ messageId });
+              }
 
               i = openTagEnd + 1;
             } else {

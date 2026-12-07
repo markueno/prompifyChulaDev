@@ -2,6 +2,7 @@
  * Remix data proxy for generated apps (ARCHITECTURE-v2.md Part 2).
  *
  *   GET    /api/data/:chatId/:resource?select=col1,col2&limit=100   -> rows
+ *          filters: &col=value (exact) / &col.ieq=value (case-insensitive), see buildEqualityFilters
  *   POST   /api/data/:chatId/:resource          body=object         -> created row
  *   PATCH  /api/data/:chatId/:resource?id=...   body=partial        -> updated row
  *   DELETE /api/data/:chatId/:resource?id=...                       -> { deleted: true }
@@ -21,10 +22,15 @@ import { getChatById, getCompanyMember } from '~/lib/database';
 import { getPostgresPool } from '~/lib/database-postgresql';
 import { getRegisteredTable, runAppQueryInSchema, type AppTableMeta } from '~/lib/data-provision.server';
 import { resolveDataApiPrincipal, tokenScopeAllows } from '~/lib/.server/data-auth';
+import { buildEqualityFilters, columnTypes, toColumnParam } from '~/lib/data-params';
 
 const MAX_ROWS = 1000;
 const VALID_COLUMN = /^[a-z][a-z0-9_]{0,62}$/;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/*
+ * 8-4-4-4-12. One group was missing, so every PATCH / DELETE from a generated app was rejected
+ * with "Valid ?id= required".
+ */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /*
  * CORS for the WebContainer preview. The generated app runs cross-origin at
@@ -202,7 +208,14 @@ async function loaderImpl({ request, params, context }: LoaderFunctionArgs) {
   }
 
   const { ownerId, table } = resolved;
-  const cols = columnSet(table);
+
+  /*
+   * The registry lists only the columns the app declared; id / created_at / updated_at are added
+   * to every table automatically and are not in it. They were therefore missing from every row
+   * this endpoint returned, and an app that links or edits records (an issue's sprint, assignees,
+   * reporter; PATCH ?id=) could not work — the Projects template showed "Something went wrong".
+   */
+  const cols = new Set(['id', ...columnSet(table), 'created_at', 'updated_at']);
   const url = new URL(request.url);
 
   // select — whitelist against the registered columns; default to all.
@@ -229,8 +242,14 @@ async function loaderImpl({ request, params, context }: LoaderFunctionArgs) {
 
   // Identifiers come from the registry (validated at import); double-quoted.
   const selectList = selectCols.map(c => `"${c}"`).join(', ');
-  const sql = `SELECT ${selectList} FROM "${table.table_name}" ORDER BY created_at DESC LIMIT $1 OFFSET $2`;
-  const result = await runAppQueryInSchema(ownerId, table.schema_name, sql, [limit, offset]);
+  const filters = buildEqualityFilters(url.searchParams, cols, 3);
+
+  if ('error' in filters) {
+    return json({ error: filters.error }, { status: 400 });
+  }
+
+  const sql = `SELECT ${selectList} FROM "${table.table_name}" ${filters.where} ORDER BY created_at DESC LIMIT $1 OFFSET $2`;
+  const result = await runAppQueryInSchema(ownerId, table.schema_name, sql, [limit, offset, ...filters.values]);
 
   if (!result.ok) {
     return json({ error: result.error || 'Query failed' }, { status: 500 });
@@ -299,7 +318,8 @@ async function actionImpl({ request, params, context }: ActionFunctionArgs) {
 
     const colNames = entries.map(([k]) => `"${k}"`);
     const placeholders = entries.map((_, i) => `$${i + 1}`);
-    const values = entries.map(([, v]) => v);
+    const types = columnTypes(table.columns);
+    const values = entries.map(([k, v]) => toColumnParam(types.get(k), v));
     const sql = `INSERT INTO "${table.table_name}" (${colNames.join(', ')}) VALUES (${placeholders.join(', ')}) RETURNING *`;
 
     const result = await runAppQueryInSchema(ownerId, table.schema_name, sql, values);
@@ -342,7 +362,8 @@ async function actionImpl({ request, params, context }: ActionFunctionArgs) {
     }
 
     const setClause = entries.map(([k], i) => `"${k}" = $${i + 1}`).join(', ');
-    const values = entries.map(([, v]) => v);
+    const types = columnTypes(table.columns);
+    const values = entries.map(([k, v]) => toColumnParam(types.get(k), v));
     values.push(id);
 
     const sql = `UPDATE "${table.table_name}" SET ${setClause}, updated_at = now() WHERE id = $${values.length} RETURNING *`;

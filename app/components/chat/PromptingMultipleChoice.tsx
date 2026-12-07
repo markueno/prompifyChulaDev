@@ -5,7 +5,8 @@ import type { FillBlanksTemplate } from '~/lib/questionnaire/types';
 import { CompanyContextModal } from './CompanyContextModal';
 import { DESIGN_SYSTEMS } from '~/lib/design-systems';
 import { readCachedContext, syncWorkspaceContext } from '~/lib/workspaceContext';
-import { selectedVertical } from '~/lib/stores/vertical';
+import { selectedVertical, templateForVertical, wizardChoices } from '~/lib/stores/vertical';
+import { BRAND_PRESETS } from '~/lib/template-theme';
 
 // ─── Color math ───────────────────────────────────────────────────────────────
 
@@ -265,12 +266,16 @@ const QUESTIONS: Question[] = [
     label: 'What kind of app?',
     description: 'This shapes the architecture and core feature set.',
     options: [
-      { id: 'crm', label: 'CRM / Forecast Tools', description: 'Sales forecasting and customer tracking' },
-      { id: 'inventory', label: 'Inventory Management', description: 'Stock and product tracking workflows' },
-      { id: 'hr', label: 'HR App', description: 'Timesheets, leave, expenses, payroll' },
+      { id: 'crm', label: 'CRM / Sales', description: 'Leads, contacts, companies and a deal pipeline' },
+      {
+        id: 'inventory',
+        label: 'Warehouse / Inventory',
+        description: 'Items, locations, stock movements, purchase orders',
+      },
+      { id: 'projects', label: 'Project Management', description: 'Board, backlog, sprints and roadmap' },
+      { id: 'helpdesk', label: 'Helpdesk', description: 'Support tickets, conversations, custom fields' },
       { id: 'appointment', label: 'Appointment App', description: 'Booking, timetables, and scheduling' },
-      { id: 'knowledge', label: 'Knowledge Hub', description: 'Internal docs, guides, and dashboards' },
-      { id: 'landing', label: 'Landing Page / Blog', description: 'Marketing website or content blog' },
+      { id: 'landing', label: 'Landing Page', description: 'Marketing website with a contact form' },
     ],
   },
   {
@@ -315,20 +320,20 @@ const ARCHETYPE_NOTES: Record<string, { archetype: string; notes: string }> = {
     notes:
       'Common features for this app type: a product catalogue with SKUs, stock levels tracked per warehouse or location, low-stock and reorder alerts, purchase and sales orders, supplier records, invoices, and an audit trail of every stock movement. Role-based dashboards separate what a warehouse operator sees from what a manager sees. Structure it as a sidebar dashboard with searchable tables, inline quantity edits, and a movement history per product. ADAPT these to match the user\u2019s specific description above \u2014 do not build features the user didn\u2019t ask for.',
   },
-  hr: {
-    archetype: 'HR management application',
+  helpdesk: {
+    archetype: 'Helpdesk / support ticketing application',
     notes:
-      'Common features for this app type: timesheet submission with an approval step, leave requests that carry remaining balances through multi-step approval, expense claims with receipts, payroll summaries and downloadable payslips. Build distinct portals per role \u2014 an employee sees only their own records, a manager sees their team\u2019s pending queue, an admin sees everyone. Structure it as a role-aware dashboard that surfaces pending approvals first. ADAPT these to match the user\u2019s specific description above \u2014 do not build features the user didn\u2019t ask for.',
+      'Common features for this app type: a ticket queue filtered by status with search, a ticket page with the customer conversation and staff replies, status and priority controls, departments, custom ticket fields the business manages itself, and a dashboard of open, pending and resolved work. ADAPT these to match the user\u2019s specific description above \u2014 do not build features the user didn\u2019t ask for.',
+  },
+  projects: {
+    archetype: 'Project management tool',
+    notes:
+      'Common features for this app type: a board of issues in workflow columns with drag and drop, issue types, priorities, assignees and due dates, a backlog, sprints, a roadmap of larger pieces of work, comments on issues, and a team list. ADAPT these to match the user\u2019s specific description above \u2014 do not build features the user didn\u2019t ask for.',
   },
   appointment: {
     archetype: 'Appointment / scheduling application',
     notes:
       'Common features for this app type: bookable services with durations, slot selection constrained by real availability, a calendar with day, week and month views supporting drag to reschedule, booking confirmations and reminders, and cancellation handling. Structure it around the calendar as the primary surface, with a side list of upcoming bookings. ADAPT these to match the user\u2019s specific description above \u2014 if the user describes an internal team scheduling tool, build THAT, not a generic customer-facing booking app.',
-  },
-  knowledge: {
-    archetype: 'Knowledge hub / document portal',
-    notes:
-      'Common features for this app type: a document portal organised by a nested category tree in a persistent sidebar, full-text search across articles, page version history, and role-based access to sections. Treat this as written, structured pages authored in the app \u2014 a wiki or handbook model \u2014 rather than a file-upload manager, unless the user asks for uploads. Structure it as three panes: nav tree, article body, and an on-page table of contents. ADAPT these to match the user\u2019s specific description above \u2014 do not build features the user didn\u2019t ask for.',
   },
   landing: {
     archetype: 'Landing page / marketing website',
@@ -414,33 +419,36 @@ const FILL_BLANKS_TEMPLATES: Record<string, FillBlanksTemplate> = {
       },
     ],
   },
-  hr: {
-    parts: ["I'm building an HR app for a ", ' ', ' company to help manage ', '.'],
+  helpdesk: {
+    parts: ["I'm building a helpdesk for a ", ' ', ' team to handle ', '.'],
     blanks: [
       { id: 'company_size', options: ['small', 'growing', 'mid-sized', 'large'] },
       {
         id: 'industry',
-        options: [
-          'retail',
-          'tech',
-          'hospitality',
-          'healthcare',
-          'construction',
-          'logistics',
-          'financial',
-          'manufacturing',
-        ],
+        options: ['IT support', 'customer service', 'e-commerce', 'software', 'facilities', 'healthcare'],
       },
       {
         id: 'scope',
+        options: ['customer support tickets', 'internal IT requests', 'bug reports', 'complaints and returns'],
+      },
+    ],
+  },
+  projects: {
+    parts: ["I'm building a project management tool for ", ' to plan ', ' with ', '.'],
+    blanks: [
+      {
+        id: 'team',
         options: [
-          'timesheets and leave',
-          'expenses and payroll',
-          'all HR tasks',
-          'attendance and scheduling',
-          'employee onboarding',
+          'a design agency',
+          'a software team',
+          'a marketing team',
+          'a construction company',
+          'a consultancy',
+          'an event agency',
         ],
       },
+      { id: 'work', options: ['client projects', 'product releases', 'campaigns', 'internal work', 'events'] },
+      { id: 'method', options: ['a kanban board', 'sprints', 'a roadmap', 'simple task lists'] },
     ],
   },
   appointment: {
@@ -462,33 +470,6 @@ const FILL_BLANKS_TEMPLATES: Record<string, FillBlanksTemplate> = {
       {
         id: 'service_type',
         options: ['appointments', 'classes and sessions', 'consultations', 'treatments', 'meetings', 'home visits'],
-      },
-    ],
-  },
-  knowledge: {
-    parts: ["I'm building a knowledge hub for ", ' to share ', ' about ', '.'],
-    blanks: [
-      { id: 'audience', options: ['our internal team', 'our company', 'our clients', 'our partners', 'the public'] },
-      {
-        id: 'content_type',
-        options: [
-          'documents and guides',
-          'training materials',
-          'policies and procedures',
-          'product knowledge',
-          'video tutorials',
-          'FAQs and wikis',
-        ],
-      },
-      {
-        id: 'topic',
-        options: [
-          'our products',
-          'our services',
-          'company processes',
-          'technical documentation',
-          'onboarding materials',
-        ],
       },
     ],
   },
@@ -531,6 +512,29 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
   const [answers, setAnswers] = useState<Partial<Record<QuestionId, string>>>({});
   const [multiAnswers, setMultiAnswers] = useState<string[]>([]);
   const [palette, setPalette] = useState(['#F97316', '#FDBA74', '#C2410C']);
+
+  /*
+   * Whether the user chose colours ("Use these colors") or skipped ("use the style's colours").
+   * Skipped means no palette is sent: a template then takes the chosen style's own colours, or keeps
+   * its own when no style was picked either. paletteEdited stops the brand sync below from
+   * overwriting colours the user changed by hand.
+   */
+  const [usePalette, setUsePalette] = useState(false);
+  const [paletteEdited, setPaletteEdited] = useState(false);
+
+  // Until the user edits it, the palette shown follows the first style picked (its own colours).
+  useEffect(() => {
+    if (paletteEdited) {
+      return;
+    }
+
+    const brand = multiAnswers.find(id => id in BRAND_PRESETS);
+
+    if (brand) {
+      setPalette([...BRAND_PRESETS[brand].palette]);
+    }
+  }, [multiAnswers, paletteEdited]);
+
   const [activeColorSlot, setActiveColorSlot] = useState<number | null>(null);
   const [context, setContext] = useState('');
   const [complete, setComplete] = useState(false);
@@ -596,6 +600,7 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
   };
 
   const handleColorChange = (index: number, value: string) => {
+    setPaletteEdited(true);
     setPalette(prev => {
       const next = [...prev];
       next[index] = value;
@@ -604,14 +609,14 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
     });
   };
 
-  const buildPrompt = () => {
+  const buildPrompt = (description: string = context) => {
     const appTypeId = answers.app_type || '';
     const archetype = ARCHETYPE_NOTES[appTypeId] ?? {
       archetype: 'Web application',
       notes: 'A production-ready web application with clear UX and scalable architecture.',
     };
     const userScope = USER_SCOPE[answers.users || ''] ?? USER_SCOPE.customers;
-    const contextSentence = context.trim();
+    const contextSentence = description.trim();
     const companyCtx = getCompanyContext();
 
     const lines: string[] = [];
@@ -747,10 +752,96 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
   };
 
   /*
+   * The prompt used when the chosen app type has a ready-made template (VERTICAL_TEMPLATES).
+   *
+   * buildPrompt() above is written for building from scratch: a full-app checklist, generic feature
+   * notes, auth and payment requirements, colours as rules for the AI to apply. Against a template
+   * those conflict with its own instructions, and the template (sent last) usually won, so the
+   * user's choices were ignored. Here the priority is explicit — the user's description, then their
+   * choices, then the template's defaults — and the mechanical choices (theme, audience) are applied
+   * by Prompify itself on import (app/lib/template-customize.ts); the AI is told they are done.
+   */
+  const buildTemplatePrompt = (description: string = context) => {
+    const appTypeLabel = QUESTIONS[0].options.find(o => o.id === answers.app_type)?.label ?? 'App';
+    const audience = (answers.users as 'team' | 'customers' | 'both' | undefined) ?? 'team';
+    const contextSentence = description.trim();
+    const companyCtx = getCompanyContext();
+    const brands = multiAnswers.filter(id => DESIGN_SYSTEMS[id]);
+    const brandLabels = brands.map(id => QUESTIONS[2].options.find(o => o.id === id)?.label ?? id);
+
+    const AUDIENCE_TEXT: Record<typeof audience, string> = {
+      team: 'My team: internal staff only. No public pages.',
+      customers:
+        'My customers: the public uses it. The template’s customer-facing pages are switched on and the app opens on them; staff work in the staff area. Make the customer pages the polished front door.',
+      both: 'Both: the staff app plus the template’s public customer-facing pages.',
+    };
+
+    const lines: string[] = [];
+
+    lines.push(
+      'You are customising a ready-made Prompify template into the user’s app. The template is imported in the next message and already works: pages, data, every button. Your job is to make it match the user’s description and choices below.'
+    );
+    lines.push('');
+    lines.push(DIVIDER);
+    lines.push('PRIORITY (highest first)');
+    lines.push(DIVIDER);
+    lines.push('1. The user’s description.');
+    lines.push('2. The user’s choices.');
+    lines.push('3. The template’s defaults — keep them only where the user said nothing.');
+    lines.push('');
+
+    lines.push(DIVIDER);
+    lines.push('THE USER’S DESCRIPTION (primary spec — follow it exactly)');
+    lines.push(DIVIDER);
+    lines.push(contextSentence || '(No description given: adapt the template to the choices and the company context.)');
+    lines.push('');
+
+    lines.push(DIVIDER);
+    lines.push('THE USER’S CHOICES');
+    lines.push(DIVIDER);
+    lines.push(`App type:       ${appTypeLabel}`);
+    lines.push(`Who uses it:    ${AUDIENCE_TEXT[audience]}`);
+    lines.push(
+      `Style:          ${brandLabels.length ? brandLabels.join(' + ') : 'none chosen (keep the template’s styling)'}`
+    );
+    lines.push(
+      `Colours:        ${usePalette ? `primary ${palette[0]}, secondary ${palette[1]}, accent ${palette[2]}` : brands.length ? 'none chosen: use the style’s own colours' : 'none chosen: keep the template’s colours'}`
+    );
+    lines.push('');
+    lines.push(
+      'Prompify has already applied the colours, light or dark mode, font, type size, spacing, corner radius, button and badge shapes and shadows to the template’s theme file, and the "who uses it" answer to its settings file. Keep them. The template message that follows says exactly how to apply the description, the style and the other choices to this template: follow it. Never hard-code colours or wording in components.'
+    );
+    lines.push('');
+
+    if (companyCtx) {
+      lines.push(DIVIDER);
+      lines.push('YOUR COMPANY CONTEXT');
+      lines.push(DIVIDER);
+      lines.push('Use it for the app name, labels, departments and categories, staff names and sample data.');
+      lines.push('');
+      lines.push(companyCtx.trim());
+      lines.push('');
+    }
+
+    lines.push(DIVIDER);
+    lines.push('RULES');
+    lines.push(DIVIDER);
+    lines.push(
+      '- Change only the files that need to change. Do not rebuild the app or start a new project; no README or .env.example.'
+    );
+    lines.push('- No login or sign-up screens and no payments.');
+    lines.push(
+      '- Anything you add must work end to end, with data going through the data proxy as the template instructions describe.'
+    );
+
+    return lines.join('\n');
+  };
+
+  /*
    * Short, human-readable summary of the wizard answers — shown in the chat instead of the
    * full generated prompt (consumed via UserMessage.tsx's `summary:` annotation).
    */
-  const buildSummary = () => {
+  const buildSummary = (description: string = context) => {
     const parts: string[] = [];
     const archetype = ARCHETYPE_NOTES[answers.app_type || '']?.archetype;
 
@@ -771,19 +862,35 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
     }
 
     const base = parts.join(' · ') || 'Custom app';
-    const ctx = context.trim();
+    const ctx = description.trim();
 
     return ctx ? `${ctx.length > 50 ? ctx.slice(0, 50) + '…' : ctx} — ${base}` : base;
   };
 
-  const completeFlow = () => {
+  /*
+   * `description` is the sentence from the last step. It is passed in rather than read from the
+   * `context` state: setContext() only takes effect on the next render, so reading `context` here
+   * gave the empty string and every wizard prompt said "No description given" (2026-12-01).
+   */
+  const completeFlow = (description: string = context) => {
     /*
      * Publish the vertical before handing over the prompt. The wizard unmounts as soon as the chat
      * starts, so this is the last moment anything downstream can learn which archetype was chosen
      * — template selection reads it from here.
      */
     selectedVertical.set(answers.app_type || null);
-    onPromptChange(buildPrompt(), buildSummary());
+    wizardChoices.set({
+      audience: (answers.users as 'team' | 'customers' | 'both' | undefined) ?? null,
+      palette: usePalette ? [palette[0], palette[1], palette[2]] : null,
+      brands: multiAnswers,
+    });
+
+    // A ready-made template gets the template-aware prompt; anything else is built from scratch.
+    const hasTemplate = (templateForVertical(answers.app_type || null) ?? 'bolt-vite-react') !== 'bolt-vite-react';
+    onPromptChange(
+      hasTemplate ? buildTemplatePrompt(description) : buildPrompt(description),
+      buildSummary(description)
+    );
   };
 
   const goBack = () => {
@@ -792,6 +899,7 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
 
       // Stepping back out of the summary un-chooses the vertical along with the prompt.
       selectedVertical.set(null);
+      wizardChoices.set(null);
       onPromptChange('');
       setStep(totalSteps - 1);
 
@@ -993,7 +1101,10 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
               {QUICK_PALETTES.map(p => (
                 <button
                   key={p.name}
-                  onClick={() => setPalette(p.colors)}
+                  onClick={() => {
+                    setPaletteEdited(true);
+                    setPalette(p.colors);
+                  }}
                   className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-bolt-elements-borderColor hover:border-accent-500 bg-bolt-elements-background-depth-2 transition-colors group"
                 >
                   <span className="flex gap-0.5">
@@ -1063,13 +1174,19 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
 
           <div className="flex items-center gap-3 pt-1">
             <button
-              onClick={() => setStep(QUESTIONS.length + 1)}
+              onClick={() => {
+                setUsePalette(false);
+                setStep(QUESTIONS.length + 1);
+              }}
               className="text-sm text-bolt-elements-textSecondary hover:text-bolt-elements-textPrimary underline underline-offset-2 transition-colors"
             >
-              Skip — use defaults
+              Skip — use the style's own colors
             </button>
             <button
-              onClick={() => setStep(QUESTIONS.length + 1)}
+              onClick={() => {
+                setUsePalette(true);
+                setStep(QUESTIONS.length + 1);
+              }}
               className="ml-auto rounded-xl bg-accent-500 px-5 py-2.5 text-sm font-semibold text-white hover:bg-accent-600 transition-colors"
             >
               Use these colors →
@@ -1101,7 +1218,7 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
             template={FILL_BLANKS_TEMPLATES[answers.app_type || '']}
             onContinue={sentence => {
               setContext(sentence);
-              completeFlow();
+              completeFlow(sentence);
             }}
           />
         </div>
