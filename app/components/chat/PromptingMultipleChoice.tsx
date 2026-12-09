@@ -7,6 +7,7 @@ import { DESIGN_SYSTEMS } from '~/lib/design-systems';
 import { readCachedContext, syncWorkspaceContext } from '~/lib/workspaceContext';
 import { selectedVertical, templateForVertical, wizardChoices } from '~/lib/stores/vertical';
 import { BRAND_PRESETS } from '~/lib/template-theme';
+import { parseCompanyPalette } from '~/lib/company-palette';
 
 // ─── Color math ───────────────────────────────────────────────────────────────
 
@@ -522,9 +523,20 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
   const [usePalette, setUsePalette] = useState(false);
   const [paletteEdited, setPaletteEdited] = useState(false);
 
-  // Until the user edits it, the palette shown follows the first style picked (its own colours).
+  // The brand colours from the company context (company-palette.ts), offered as "Your company".
+  const [companyPalette, setCompanyPalette] = useState(() => parseCompanyPalette(readCachedContext()));
+
+  /*
+   * Until the user edits it, the palette shown is the company's colours when the context has them,
+   * otherwise the first style picked (its own colours).
+   */
   useEffect(() => {
     if (paletteEdited) {
+      return;
+    }
+
+    if (companyPalette) {
+      setPalette([...companyPalette]);
       return;
     }
 
@@ -533,7 +545,7 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
     if (brand) {
       setPalette([...BRAND_PRESETS[brand].palette]);
     }
-  }, [multiAnswers, paletteEdited]);
+  }, [multiAnswers, paletteEdited, companyPalette]);
 
   const [activeColorSlot, setActiveColorSlot] = useState<number | null>(null);
   const [context, setContext] = useState('');
@@ -553,7 +565,10 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
    * browser that generated it (and migrate any pre-workspace localStorage copy up).
    */
   useEffect(() => {
-    void syncWorkspaceContext().then(content => setHasCompanyContext(!!content));
+    void syncWorkspaceContext().then(content => {
+      setHasCompanyContext(!!content);
+      setCompanyPalette(parseCompanyPalette(content));
+    });
   }, []);
 
   const handleContextModalChange = useCallback(
@@ -562,6 +577,7 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
 
       if (!open) {
         setHasCompanyContext(!!getCompanyContext());
+        setCompanyPalette(parseCompanyPalette(getCompanyContext()));
       }
     },
     [getCompanyContext]
@@ -1089,7 +1105,9 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
         <div className="space-y-4">
           <h3 className="text-xl font-semibold text-bolt-elements-textPrimary">Choose your color palette</h3>
           <p className="text-sm text-bolt-elements-textSecondary">
-            Pick colors that define your brand. Each role has a purpose.
+            {companyPalette && !paletteEdited
+              ? 'Pre-filled with the colors from your company context. Keep them, or pick others below.'
+              : 'Pick colors that define your brand. Each role has a purpose.'}
           </p>
 
           {/* Quick palettes */}
@@ -1098,25 +1116,31 @@ export function PromptingMultipleChoice({ onPromptChange }: PromptingMultipleCho
               Quick palettes
             </p>
             <div className="flex flex-wrap gap-2">
-              {QUICK_PALETTES.map(p => (
-                <button
-                  key={p.name}
-                  onClick={() => {
-                    setPaletteEdited(true);
-                    setPalette(p.colors);
-                  }}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-bolt-elements-borderColor hover:border-accent-500 bg-bolt-elements-background-depth-2 transition-colors group"
-                >
-                  <span className="flex gap-0.5">
-                    {p.colors.map((c, i) => (
-                      <span key={i} className="w-3 h-3 rounded-full border border-black/10" style={{ background: c }} />
-                    ))}
-                  </span>
-                  <span className="text-xs text-bolt-elements-textSecondary group-hover:text-bolt-elements-textPrimary transition-colors">
-                    {p.name}
-                  </span>
-                </button>
-              ))}
+              {[...(companyPalette ? [{ name: 'Your company', colors: companyPalette }] : []), ...QUICK_PALETTES].map(
+                p => (
+                  <button
+                    key={p.name}
+                    onClick={() => {
+                      setPaletteEdited(true);
+                      setPalette([...p.colors]);
+                    }}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-bolt-elements-borderColor hover:border-accent-500 bg-bolt-elements-background-depth-2 transition-colors group"
+                  >
+                    <span className="flex gap-0.5">
+                      {p.colors.map((c, i) => (
+                        <span
+                          key={i}
+                          className="w-3 h-3 rounded-full border border-black/10"
+                          style={{ background: c }}
+                        />
+                      ))}
+                    </span>
+                    <span className="text-xs text-bolt-elements-textSecondary group-hover:text-bolt-elements-textPrimary transition-colors">
+                      {p.name}
+                    </span>
+                  </button>
+                )
+              )}
             </div>
           </div>
 
