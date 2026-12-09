@@ -29,6 +29,15 @@ export const PROVIDER_REGEX = /\[Provider: (.*?)\]\n\n/;
  * the browser to put the builder tab to sleep mid-generation.
  */
 export const DEFAULT_MODEL = 'deepseek-v4-flash';
+
+/*
+ * Models no longer offered, and what to use instead. Old chats name the model in every user message
+ * and browsers keep the last choice in a cookie, so both are mapped here rather than failing.
+ * V4 Pro removed 2026-12-09: too slow for app generation, and only admins could switch away from it.
+ */
+export const RETIRED_MODELS: Record<string, string> = { 'deepseek-v4-pro': DEFAULT_MODEL };
+
+export const currentModelName = (model: string) => RETIRED_MODELS[model] ?? model;
 export const PROMPT_COOKIE_KEY = 'cachedPrompt';
 export const DISABLE_DYNAMIC_MODELS = 'DISABLE_DYNAMIC_MODELS';
 

@@ -1,5 +1,5 @@
 import { type Message } from 'ai';
-import { DEFAULT_MODEL, MODEL_REGEX, PROVIDER_REGEX } from '~/utils/constants';
+import { currentModelName, DEFAULT_MODEL, MODEL_REGEX, PROVIDER_REGEX } from '~/utils/constants';
 import { DEFAULT_PROVIDER } from '~/utils/constants.server';
 import { IGNORE_PATTERNS, type FileMap } from './constants';
 import ignore from 'ignore';
@@ -21,7 +21,7 @@ export function extractPropertiesFromMessage(message: Omit<Message, 'id'>): {
    * Extract model
    * const modelMatch = message.content.match(MODEL_REGEX);
    */
-  const model = modelMatch ? modelMatch[1] : DEFAULT_MODEL;
+  const model = modelMatch ? currentModelName(modelMatch[1]) : DEFAULT_MODEL;
 
   /*
    * Extract provider

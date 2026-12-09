@@ -38,7 +38,7 @@ export const PROVIDER_NAMES = [
 
 /**
  * Matches DEFAULT_PROVIDER on the server, which resolves to whichever provider defines
- * DEFAULT_MODEL (`deepseek-v4-pro`).
+ * DEFAULT_MODEL (`deepseek-v4-flash`).
  */
 export const DEFAULT_PROVIDER_NAME = 'Deepseek';
 

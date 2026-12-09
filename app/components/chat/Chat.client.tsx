@@ -10,7 +10,7 @@ import { useMessageParser, usePromptEnhancer, useShortcuts, useSnapScroll } from
 import { description, chatId, chatMetadata, useChatHistory } from '~/lib/persistence';
 import { chatStore } from '~/lib/stores/chat';
 import { workbenchStore } from '~/lib/stores/workbench';
-import { DEFAULT_MODEL, PROMPT_COOKIE_KEY } from '~/utils/constants';
+import { currentModelName, DEFAULT_MODEL, PROMPT_COOKIE_KEY } from '~/utils/constants';
 import { DEFAULT_PROVIDER_NAME, providerStub } from '~/utils/provider-metadata';
 import { cubicEasingFn } from '~/utils/easings';
 import { createScopedLogger, renderLogger } from '~/utils/logger';
@@ -532,7 +532,8 @@ export const ChatImpl = memo(
 
     const [model, setModel] = useState(() => {
       const savedModel = Cookies.get('selectedModel');
-      return savedModel || DEFAULT_MODEL;
+      // A saved choice of a model no longer offered (e.g. V4 Pro) becomes its replacement.
+      return savedModel ? currentModelName(savedModel) : DEFAULT_MODEL;
     });
     const [provider, setProvider] = useState(() => {
       const savedProvider = Cookies.get('selectedProvider');
