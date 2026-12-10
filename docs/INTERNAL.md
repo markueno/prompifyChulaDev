@@ -320,6 +320,10 @@ ls -lh pre-*.dump                          # confirm non-zero
 - `--build` is required. Without it compose reuses the existing `bolt-ai:production` image, because
   the service declares both `image:` and `build:`. This is how a stale runtime survives a "deploy".
 - If Docker reports CACHED on the pnpm step when it shouldn't, add `--no-cache`.
+- Each deploy leaves ~2 GB of build cache and old image layers. Every month or two:
+  `sudo docker builder prune -f && sudo docker image prune -f` (safe: never touches images that
+  running containers use). On 2026-12-10 this plus removing three stale `bolt-ai` tags took the
+  Huawei disk from 84% to 49%.
 - Prod `.env` must have `AUTH_DISABLED=false`. Never copy staging's `.env` over it — staging ran
   with auth disabled and a different database password.
 - Changing `JWT_SECRET` logs everyone out.
@@ -1103,6 +1107,94 @@ known-good version. Things that travel badly:
   reference them by root-relative path, so moving them mid-flight breaks production for no benefit.
   Do it as part of standing up the new host, where the paths are being rewritten anyway.
 
+### GCP migration plan (written 2026-12-10)
+
+Goal: stand Google Cloud up next to Huawei, test it privately, then switch DNS silently — users and
+testers notice nothing. Huawei stays up as a proxy and fallback until GCP has run cleanly for 1–2
+weeks.
+
+**What the Huawei inventory showed (2026-12-10):** Ubuntu 24.04, 16 vCPU / 60 GB RAM, but the whole
+stack uses ~2 GB (app 125 MB, Postgres 146 MB, Chromium 254 MB). Database 125 MB (45 users, 104
+projects, 141 tables; `chats` is 94 MB of it). ~7,000 requests/day. Disk 40 GB at 84%: Docker images
+23 GB + build cache 13.5 GB (12 GB reclaimable) — not data. `/root/qa/ssl` is empty;
+`/etc/nginx/dhparam.pem` is the only host file compose needs. No host crontab. `uniagentd` is
+Huawei's monitoring agent (not needed on GCP). Deployed user apps live on Netlify, not here.
+
+#### Target
+
+| | Choice |
+|---|---|
+| VM | Compute Engine **e2-standard-2** (2 vCPU, 8 GB). Resizing is a stop/start if builds feel slow |
+| Disk | **50 GB balanced persistent disk** (plus `docker builder prune` after deploys) |
+| Region | **Bangkok** if it is in the region list, otherwise `asia-southeast1` (Singapore) |
+| OS | Ubuntu 24.04 LTS (same as Huawei) |
+| Network | Static external IP; firewall 80/443 open, 22 from the user's IP only (or IAP) |
+| Database | Postgres 15 in Docker, same compose file — Cloud SQL can come later |
+| Files | Keep using Huawei OBS (`S3_*` unchanged) at first; move to Cloud Storage later |
+| DNS | NameSilo (A records for `prompify.com` and `www`) |
+
+Nothing that names the domain changes: `APP_URL` / `SITE_URL` stay `https://www.prompify.com`, the
+Stripe webhook, Resend's DNS records and KooGallery callbacks all use the domain.
+
+#### Phase 0 — on Huawei, now
+
+1. Free disk: `sudo docker builder prune -f` (and `sudo docker image prune -f`).
+2. In NameSilo, set the TTL of the `prompify.com` / `www` A records to the lowest allowed (NameSilo's
+   minimum may be 3600 s) at least a day before cutover.
+3. ~~Find out whether KooGallery is live~~ — **checked 2026-12-10: never used.** No calls to the
+   endpoints in 30 days of nginx logs (the only hits were browsers fetching the routes' JS chunks
+   under `/assets/`), 0 rows in `koogallery_instances` and `koogallery_logs`. Nothing to carry over;
+   the endpoints move with the code and keep working on the domain if a listing is ever activated.
+
+#### Phase 1 — build GCP (no user impact)
+
+1. Project + billing; enable Compute Engine; create the VM, static IP and firewall rules above.
+2. Install Docker Engine + compose plugin; add a read-only GitHub deploy key; clone the repo into
+   `/root/prompifyChulaDev`; `git checkout -B EulerOS origin/feat/persistence-on-euleros`.
+3. Copy from Huawei by `scp` (never through git): `.env`, `/etc/nginx/dhparam.pem`, and the
+   Let's Encrypt volume (`prompifychuladev_certbot-etc`, as a tar). Copy the certificate **after**
+   the ~2026-12-17 renewal, or again just before cutover. `mkdir -p /root/qa/ssl`.
+   Do **not** copy `ssl_prompifycom/` (the leaked key).
+4. Rehearse the data move: restore last night's dump into GCP Postgres.
+5. Start `postgres redis app chromium nginx` only. **Do not start `backup` or `cron` yet**:
+   backup would write WAL into the same OBS prefix as Huawei, and cron would send inactivity
+   emails to real users from the copied database.
+6. Test privately: add `<GCP IP> prompify.com www.prompify.com` to
+   `C:\Windows\System32\drivers\etc\hosts`, then log in, open projects, generate, save, restore a
+   version, create a company context. Remove the hosts line afterwards.
+
+#### Phase 2 — cutover (~15 min, quiet hour)
+
+1. Huawei: stop `app`; final `pg_dump`; `scp` it to GCP.
+2. GCP: stop `app`; drop + recreate the database; restore the dump; start `app`; check health.
+3. Huawei nginx: proxy everything to the GCP IP (same cert on both, `Host` header kept), so anyone
+   whose DNS still points at Huawei lands on GCP and its data. (Config to be written at the time.)
+4. NameSilo: point both A records at the GCP static IP.
+5. GCP: start `backup` and `cron`. Huawei: stop `backup` and `cron`.
+6. Watch both nginx logs for 24–48 h; Huawei's traffic should fall to zero.
+
+**Rollback** before step 4: nothing changed — start Huawei `app` again. After step 4: point DNS
+back and start Huawei `app`, but data written on GCP since cutover must be dumped back first.
+
+#### Phase 3 — after 1–2 clean weeks
+
+Keep a final dump locally, then delete the Huawei VM. Keep the OBS bucket until Phase 4.
+
+#### Phase 4 — optional, later
+
+Copy OBS to a Cloud Storage bucket (`rclone`), switch the `S3_*` values to Cloud Storage's
+S3-compatible endpoint with HMAC keys. Check first that the AWS SDK's default checksum headers are
+accepted (may need `requestChecksumCalculation: 'WHEN_REQUIRED'`). The user said project data loss
+here is acceptable, so this is low priority.
+
+#### Found along the way
+
+- **Backup retention is broken.** `prune_prefix` in `scripts/backup-runner.sh` uses
+  `date -d "-N days"`, which BusyBox `date` rejects (its usage text is in the backup log), so the
+  cutoff is empty and **nothing is ever deleted** — old dumps and WAL pile up in OBS. Daily dumps
+  themselves succeed (13.5 MB). Fix: `date -u -d "@$(( $(date +%s) - days * 86400 ))" +%Y-%m-%d`.
+- Redis still runs unused (see "Redis" below) — the move is a good time to drop it.
+
 ### Deploy mechanics worth not relearning
 
 - **`--build` is not optional.** The `app` service declares both `image:` and `build:`, so compose
@@ -1175,6 +1267,15 @@ cost and attack surface for zero benefit. Removing it means dropping the service
      old helper (no thumbnails / blank check, Helpdesk portal loads every ticket).
    - After deploy: open a project, generate a small change, confirm the gallery tile and that
      `reply usage:` lines appear in `docker logs prompify-app`.
+   - **Deployed 2026-12-09** (`7aab916`). First live generations ran on V4 Pro because the
+     browser cookie kept the old choice: the reply itself took 2 min (11,953 tokens), but the tab
+     then went quiet (no client-trace lines after the reply) — unexplained, re-check on Flash.
+     That message sent 112k prompt tokens in one call; look at it after the next Flash run.
+   - **Follow-up release 2026-12-09:** `fef0ab2` — the wizard's colour step is pre-filled with the
+     company context's brand colours and offers them as "Your company" (`app/lib/company-palette.ts`,
+     + spec); `f4c5948` — DeepSeek V4 Flash is the only DeepSeek model: Pro removed from the list,
+     and old chats / saved cookies naming it run on Flash (`RETIRED_MODELS` in `app/utils/constants.ts`,
+     + spec). Deploy like section 5; no schema change.
 1. **DB-1 — make `createPostgresTables()` complete.** Clean up the orphan chats or make the
    `project_id` FK migration tolerant. Until this is fixed, every schema change risks a silent
    "column/relation does not exist" in production and the ensure-function workaround keeps growing.
