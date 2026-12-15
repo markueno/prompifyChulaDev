@@ -1,7 +1,7 @@
 /*
  * app/lib/.server/storage.ts
  *
- * S3-compatible content-addressed blob storage (Huawei OBS via @aws-sdk/client-s3).
+ * S3-compatible content-addressed blob storage (Huawei OBS or Google Cloud Storage via @aws-sdk/client-s3).
  * Provider-agnostic by design — see ARCHITECTURE-v2.md:872-885. Imported by nothing yet (Day 1).
  */
 import {
@@ -31,7 +31,16 @@ function getClient(): S3Client {
       endpoint,
       region,
       credentials: { accessKeyId, secretAccessKey },
-      forcePathStyle: false, // OBS supports virtual-hosted style — IMPLEMENTATION-PLAN §1.4a
+      forcePathStyle: false, // OBS and Google Cloud Storage both support virtual-hosted style
+
+      /*
+       * Recent SDK versions add CRC32 checksums to every upload by default (and to presigned PUT
+       * URLs, which the browser then has to match). Google Cloud Storage's S3-compatible API does
+       * not accept them, and OBS needs none of them. Only send checksums when an operation
+       * requires one. Same setting as the backup runner's AWS_REQUEST_CHECKSUM_CALCULATION.
+       */
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
     });
   }
 
