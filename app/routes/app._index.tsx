@@ -72,7 +72,14 @@ export const meta: MetaFunction = () => {
 export default function AppIndex() {
   return (
     <LandingAppChrome>
-      <div className="landing-app-chrome flex min-h-0 w-full flex-1 flex-col">
+      {/*
+       * Exactly one screen tall. The shared chrome only sets a MINIMUM height, so a long chat grew
+       * the page and the browser scrolled the whole document: BaseChat's own scroll container never
+       * scrolled, the sticky composer sat at the very end of the page, the header scrolled away,
+       * and "Jump to latest" (which listens to that container) never appeared. The other pages
+       * using the chrome keep scrolling as a page.
+       */}
+      <div className="landing-app-chrome flex h-[100dvh] min-h-0 w-full flex-col overflow-hidden">
         <FloatingHeader />
         <div className="relative flex min-h-0 flex-1 flex-col">
           <ClientOnly fallback={<BaseChat />}>{() => <Chat />}</ClientOnly>
