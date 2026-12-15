@@ -3,16 +3,23 @@
 #
 # Three-layer Postgres backup loop, run inside the `backup` compose service
 # (postgres:15-alpine + aws-cli):
-#   Layer 1: WAL segments  -> s3://$S3_BUCKET/backups/wal/     (every 60s)
-#   Layer 2: pg_dump -Fc   -> s3://$S3_BUCKET/backups/daily/   (daily 03:00-03:59 UTC)
-#   Layer 3: pg_basebackup -> s3://$S3_BUCKET/backups/weekly/  (Sunday 03:00-03:59 UTC)
+#   Layer 1: WAL segments  -> s3://$S3_BUCKET/$BACKUP_PREFIX/wal/     (every 60s)
+#   Layer 2: pg_dump -Fc   -> s3://$S3_BUCKET/$BACKUP_PREFIX/daily/   (daily 03:00-03:59 UTC)
+#   Layer 3: pg_basebackup -> s3://$S3_BUCKET/$BACKUP_PREFIX/weekly/  (Sunday 03:00-03:59 UTC)
 # Retention: WAL 7 days, dailies 30 days, weeklies 4 weeks (enforced after each upload window).
+#
+# BACKUP_PREFIX (default `backups`) is the folder all three layers go to. Each database cluster
+# needs its own: WAL segment names restart with every new cluster, so a second server writing
+# to the same folder overwrites the first one's segments with unrelated ones. The GCP server
+# uses `backups-gcp` (set in its .env); Huawei's history stays untouched under `backups/`.
 #
 # Design notes (plan Step 18.3): single script = single point to debug; no cron daemon in
 # Alpine; if this container dies, WAL files simply accumulate on the shared volume and
 # Postgres is unaffected. CRITICAL alert when the WAL backlog exceeds 100 files.
 
 set -u
+
+BACKUP_PREFIX="${BACKUP_PREFIX:-backups}"
 
 log()  { echo "[backup] $(date -u '+%Y-%m-%dT%H:%M:%SZ') $*"; }
 crit() { echo "[backup] $(date -u '+%Y-%m-%dT%H:%M:%SZ') CRITICAL: $*" >&2; }
@@ -75,7 +82,14 @@ health_check() {
 prune_prefix() {
   prefix="$1"
   days="$2"
-  cutoff=$(date -u -d "-${days} days" '+%Y-%m-%d' 2>/dev/null || date -u -v "-${days}d" '+%Y-%m-%d')
+  # Epoch arithmetic: BusyBox date (this Alpine image) rejects `-d "-7 days"`, which left the
+  # cutoff empty so nothing was ever deleted. `-d @seconds` works in BusyBox and GNU date.
+  cutoff=$(date -u -d "@$(( $(date +%s) - days * 86400 ))" '+%Y-%m-%d')
+
+  if [ -z "$cutoff" ]; then
+    crit "retention: could not compute the cutoff date for $prefix — skipping"
+    return
+  fi
 
   s3 ls "s3://$S3_BUCKET/$prefix" 2>/dev/null | while read -r d _t _size key; do
     [ -n "$key" ] || continue
@@ -98,7 +112,7 @@ LAST_DUMP_DAY=""
 LAST_BASE_WEEK=""
 LAST_PRUNE_DAY=""
 
-log "entering backup loop"
+log "entering backup loop (s3://$S3_BUCKET/$BACKUP_PREFIX/)"
 
 while true; do
   HOUR=$(date -u +%H)
@@ -110,7 +124,7 @@ while true; do
   for f in /wal_archive/*; do
     [ -f "$f" ] || continue
 
-    if s3 cp "$f" "s3://$S3_BUCKET/backups/wal/$(basename "$f")" >/dev/null 2>&1; then
+    if s3 cp "$f" "s3://$S3_BUCKET/$BACKUP_PREFIX/wal/$(basename "$f")" >/dev/null 2>&1; then
       rm -f "$f"
     else
       crit "WAL upload failed for $(basename "$f") — leaving on volume for retry"
@@ -124,7 +138,7 @@ while true; do
     log "starting daily pg_dump -> $DUMP_FILE"
 
     if pg_dump -h postgres -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner --no-acl -f "$DUMP_FILE" 2>&1; then
-      if s3 cp "$DUMP_FILE" "s3://$S3_BUCKET/backups/daily/" >/dev/null 2>&1; then
+      if s3 cp "$DUMP_FILE" "s3://$S3_BUCKET/$BACKUP_PREFIX/daily/" >/dev/null 2>&1; then
         log "daily dump uploaded: $(basename "$DUMP_FILE") ($(du -h "$DUMP_FILE" | cut -f1))"
         LAST_DUMP_DAY="$TODAY"
       else
@@ -146,7 +160,7 @@ while true; do
       TARBALL="/tmp/base-$WEEK.tar.gz"
       tar -czf "$TARBALL" -C "$BASE_DIR" . 2>/dev/null || TARBALL="$BASE_DIR/base.tar.gz"
 
-      if s3 cp "$TARBALL" "s3://$S3_BUCKET/backups/weekly/base-$WEEK.tar.gz" >/dev/null 2>&1; then
+      if s3 cp "$TARBALL" "s3://$S3_BUCKET/$BACKUP_PREFIX/weekly/base-$WEEK.tar.gz" >/dev/null 2>&1; then
         log "weekly basebackup uploaded: base-$WEEK.tar.gz"
         LAST_BASE_WEEK="$WEEK"
       else
@@ -162,9 +176,9 @@ while true; do
   # Retention — once per day, after the 03:00 window.
   if [ "$HOUR" = "04" ] && [ "$LAST_PRUNE_DAY" != "$TODAY" ]; then
     log "enforcing retention (WAL 7d, daily 30d, weekly 28d)"
-    prune_prefix "backups/wal/" 7
-    prune_prefix "backups/daily/" 30
-    prune_prefix "backups/weekly/" 28
+    prune_prefix "$BACKUP_PREFIX/wal/" 7
+    prune_prefix "$BACKUP_PREFIX/daily/" 30
+    prune_prefix "$BACKUP_PREFIX/weekly/" 28
     LAST_PRUNE_DAY="$TODAY"
   fi
 
