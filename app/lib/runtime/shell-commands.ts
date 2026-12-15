@@ -48,3 +48,66 @@ export function isPointlessShellCommand(command: string): boolean {
     steps.every(step => !step.includes('>') && (READ_ONLY.has(step.split(/\s+/)[0]) || CHECK.test(step)))
   );
 }
+
+/**
+ * True when the command leaves a quote open, so the shell would wait for the rest of it forever.
+ *
+ * Seen 2026-12-15: the AI ran prose into a command (`cat src/prompify-preview.ts I'll continue by
+ * installing…`). The apostrophe opened a quote that never closed, the terminal sat at its
+ * continuation prompt, and the builder waited on it with no end. Such a command can never do what
+ * was meant, so it is skipped like the pointless ones.
+ *
+ * Heredocs are left alone: their bodies are free text in which an apostrophe is fine.
+ */
+export function hasUnclosedQuote(command: string): boolean {
+  if (command.includes('<<')) {
+    return false;
+  }
+
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      }
+
+      continue;
+    }
+
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      }
+
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(command[i - 1]))) {
+      // A comment runs to the end of the line; an apostrophe in it opens nothing.
+      const end = command.indexOf('\n', i);
+
+      if (end === -1) {
+        break;
+      }
+
+      i = end;
+    }
+  }
+
+  return quote !== null;
+}
+
+/** Shell commands the builder skips instead of running. */
+export function shouldSkipShellCommand(command: string): boolean {
+  return isPointlessShellCommand(command) || hasUnclosedQuote(command);
+}

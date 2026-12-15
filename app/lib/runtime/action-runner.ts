@@ -10,7 +10,7 @@ import type { PreviewsStore } from '~/lib/stores/previews';
 import { chatId } from '~/lib/persistence';
 import { bumpDataProxyVersion } from '~/lib/stores/data-version';
 import { trace, traceStart } from '~/lib/diagnostics/clientTrace';
-import { isPointlessShellCommand } from './shell-commands';
+import { shouldSkipShellCommand } from './shell-commands';
 
 const logger = createScopedLogger('ActionRunner');
 
@@ -183,8 +183,8 @@ export class ActionRunner {
            * preview went down for nothing. Prompify runs its own build check after each reply
            * (build-check.ts) and reports real errors back to the AI.
            */
-          if (isPointlessShellCommand(action.content)) {
-            logger.debug(`[shell] skipped (output is never seen): ${action.content}`);
+          if (shouldSkipShellCommand(action.content)) {
+            logger.debug(`[shell] skipped (output is never seen, or the command is malformed): ${action.content}`);
             break;
           }
 

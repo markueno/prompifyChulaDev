@@ -110,7 +110,7 @@ export function AppStatusCard({ app, companySlug, userRole }: AppStatusCardProps
             </sleepFetcher.Form>
           )}
           {app.status === 'draft' && (
-            <Link to={`/app?companyId=${companySlug}&projectId=${app.id}`}>
+            <Link to={`/app?companyId=${companySlug}&projectId=${app.id}`} reloadDocument>
               <Button size="sm" variant="outline">
                 Build
               </Button>

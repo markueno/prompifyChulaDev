@@ -191,6 +191,7 @@ export default function SettingsPage() {
           </div>
           <Link
             to="/app/"
+            reloadDocument
             className="rounded-lg border border-white/60 dark:border-[#423322] bg-white/80 dark:bg-[#221a10] px-4 py-2 text-sm font-medium shadow-sm backdrop-blur-md transition-colors hover:bg-white dark:hover:bg-[#2a2016]"
           >
             Back to app

@@ -77,7 +77,7 @@ export default function CompanyDashboard() {
               </Button>
             </Link>
             {canBuild && (
-              <Link to={`/app?company=${company.slug}`}>
+              <Link to={`/app?company=${company.slug}`} reloadDocument>
                 <Button size="sm">+ New App</Button>
               </Link>
             )}
@@ -88,7 +88,7 @@ export default function CompanyDashboard() {
           <div className="text-center py-16 text-bolt-elements-textSecondary">
             <p className="text-lg mb-2">No apps yet</p>
             {canBuild && (
-              <Link to={`/app?company=${company.slug}`}>
+              <Link to={`/app?company=${company.slug}`} reloadDocument>
                 <Button>Build your first app</Button>
               </Link>
             )}

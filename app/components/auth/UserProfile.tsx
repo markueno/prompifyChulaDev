@@ -1,5 +1,4 @@
 import { useStore } from '@nanostores/react';
-import { useSubmit } from '@remix-run/react';
 import { useState } from 'react';
 import { Dropdown, DropdownItem } from '~/components/ui/Dropdown';
 import { ChangePasswordDialog } from '~/components/auth/ChangePasswordDialog';
@@ -11,8 +10,20 @@ interface UserProfileProps {
   user: User | null;
 }
 
+/*
+ * A native form post, so signing out is a full page load. Remix's submit() followed the redirect
+ * in-app, which kept the builder's stores (the open project's files, name and chat id) alive into
+ * whoever signed in next in the same tab. See lib/persistence/staleChatGuard.ts.
+ */
+function signOut() {
+  const form = document.createElement('form');
+  form.method = 'post';
+  form.action = '/auth/logout';
+  document.body.appendChild(form);
+  form.submit();
+}
+
 export function UserProfile({ user }: UserProfileProps) {
-  const submit = useSubmit();
   const profile = useStore(profileStore);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   // Display name: nickname if set, otherwise auth email
@@ -105,7 +116,7 @@ export function UserProfile({ user }: UserProfileProps) {
         <DropdownItem asChild>
           <button
             type="button"
-            onClick={() => submit(null, { method: 'post', action: '/auth/logout' })}
+            onClick={signOut}
             className="flex items-center gap-2 px-3 py-2 text-sm w-full text-left text-red-600 hover:text-red-700"
           >
             <div className="i-ph:sign-out text-lg" />

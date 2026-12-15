@@ -89,6 +89,7 @@ export default function AppOverview() {
             {/* Solid surface: a border-only button over the photo background was barely visible. */}
             <Link
               to="/app/"
+              reloadDocument
               className="rounded-lg border border-bolt-elements-borderColor bg-bolt-elements-background-depth-1 px-4 py-2 text-sm font-medium text-bolt-elements-textPrimary shadow-sm transition-colors hover:bg-bolt-elements-background-depth-2"
             >
               Back to app
@@ -170,7 +171,7 @@ export default function AppOverview() {
                       className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                     >
                       <div className="min-w-0 flex-1">
-                        <Link to={chatPath} className="font-medium text-accent hover:underline">
+                        <Link to={chatPath} reloadDocument className="font-medium text-accent hover:underline">
                           {run.projectTitle?.trim() || 'Untitled project'}
                         </Link>
                         <p className="truncate text-xs text-bolt-elements-textSecondary">
@@ -181,6 +182,7 @@ export default function AppOverview() {
                       </div>
                       <Link
                         to={chatPath}
+                        reloadDocument
                         className="shrink-0 text-sm text-bolt-elements-textSecondary hover:text-bolt-elements-textPrimary"
                       >
                         Open →

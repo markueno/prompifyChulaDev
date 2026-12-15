@@ -117,6 +117,7 @@ function ProjectLinks({
         <Link
           key={`${project.projectId ?? ''}-${project.chatUrlId ?? ''}`}
           to={buildProjectChatPath(project.projectId || DEFAULT_PROJECT_ID, project.chatUrlId || '')}
+          reloadDocument
           className="rounded border border-bolt-elements-borderColor px-2 py-0.5 text-xs text-bolt-elements-textSecondary hover:text-bolt-elements-textPrimary hover:bg-bolt-elements-background-depth-2"
         >
           {project.name}
@@ -236,6 +237,7 @@ export default function DataPage() {
               </p>
               <Link
                 to="/app/"
+                reloadDocument
                 className="mt-4 inline-block rounded-lg bg-[#f97316] px-4 py-2 text-sm font-medium text-white hover:bg-[#ea5a0c]"
               >
                 Go to app

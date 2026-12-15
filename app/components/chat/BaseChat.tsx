@@ -499,7 +499,8 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
          * there would be nothing to do with sharing.
          */}
         {viewOnlyProject ? null : <ClientOnly>{() => <Menu />}</ClientOnly>}
-        {chatStarted && isAtBottom === false && onJumpToBottom && (
+        {/* Builders get this button just above the composer (below); this copy is for viewers. */}
+        {!canBuild && chatStarted && isAtBottom === false && onJumpToBottom && (
           <button
             type="button"
             onClick={onJumpToBottom}
@@ -580,6 +581,20 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
                   'sticky bottom-2': chatStarted,
                 })}
               >
+                {/*
+                 * Anchored to the sticky composer, so it sits over the chat column. Centred on the
+                 * whole page it landed over the preview, away from where the reader is looking.
+                 */}
+                {chatStarted && isAtBottom === false && onJumpToBottom && (
+                  <button
+                    type="button"
+                    onClick={onJumpToBottom}
+                    className="absolute -top-12 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-bolt-elements-borderColor bg-bolt-elements-background-depth-2 px-4 py-2 text-sm font-medium text-bolt-elements-textPrimary shadow-lg transition-colors hover:bg-bolt-elements-background-depth-3"
+                  >
+                    <span className="i-ph:arrow-down h-4 w-4" />
+                    Jump to latest
+                  </button>
+                )}
                 <div className="bg-bolt-elements-background-depth-2">
                   {actionAlert && (
                     <ChatAlert

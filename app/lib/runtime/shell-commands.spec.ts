@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isPointlessShellCommand } from './shell-commands';
+import { hasUnclosedQuote, isPointlessShellCommand, shouldSkipShellCommand } from './shell-commands';
 
 describe('isPointlessShellCommand', () => {
   it.each([
@@ -23,5 +23,27 @@ describe('isPointlessShellCommand', () => {
     '',
   ])('runs %s', command => {
     expect(isPointlessShellCommand(command)).toBe(false);
+  });
+});
+
+describe('hasUnclosedQuote', () => {
+  it.each([
+    "cat src/prompify-preview.ts I'll continue by installing dependencies and rewriting",
+    'echo "unterminated',
+    "npm install x && echo 'oops",
+  ])('flags %s', command => {
+    expect(hasUnclosedQuote(command)).toBe(true);
+    expect(shouldSkipShellCommand(command)).toBe(true);
+  });
+
+  it.each([
+    'npm install',
+    `echo "it's fine" > notes.txt`,
+    `node -e 'console.log("hi")'`,
+    "mkdir -p src # don't worry",
+    "cat > a.txt <<'EOF'\nI'll be fine\nEOF",
+    'echo \\"escaped',
+  ])('accepts %s', command => {
+    expect(hasUnclosedQuote(command)).toBe(false);
   });
 });

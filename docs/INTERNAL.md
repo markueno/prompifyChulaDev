@@ -83,7 +83,7 @@ Also do not delete `app/utils/process-shim.ts` (present, verified) — see
 | Host | Huawei VM `159.138.244.247` — live `prompify.com` |
 | Repo path | `~/prompifyChulaDev` (root's home, so `/root/prompifyChulaDev`) |
 | Deployed branch | local **`EulerOS`**, reset onto `origin/feat/persistence-on-euleros` |
-| Remote | `github.com/markueno/prompifyChulaDev` (private) |
+| Remote | `github.com/markueno/prompifyChulaDev`. Found **public** on 2026-12-11 (an anonymous clone worked); only markueno can make it private. Servers clone over HTTPS with no saved credentials |
 | Postgres | container `prompify-postgres`, db `prompify`, user `prompify_user` |
 | DB volume | `prompifychuladev_postgres_data` |
 
@@ -1126,7 +1126,7 @@ Huawei's monitoring agent (not needed on GCP). Deployed user apps live on Netlif
 |---|---|
 | VM | Compute Engine **e2-standard-2** (2 vCPU, 8 GB). Resizing is a stop/start if builds feel slow |
 | Disk | **50 GB balanced persistent disk** (plus `docker builder prune` after deploys) |
-| Region | **Bangkok** if it is in the region list, otherwise `asia-southeast1` (Singapore) |
+| Region | `asia-southeast1` (Singapore). Bangkok (`asia-southeast3`) has no E2/N2D and N4 costs more. VM `e2-standard-2` created 2026-12-11 and kept **stopped** until the migration work, with the static IP `prompify-ip` attached |
 | OS | Ubuntu 24.04 LTS (same as Huawei) |
 | Network | Static external IP; firewall 80/443 open, 22 from the user's IP only (or IAP) |
 | Database | Postgres 15 in Docker, same compose file — Cloud SQL can come later |
@@ -1323,6 +1323,36 @@ cost and attack surface for zero benefit. Removing it means dropping the service
   data-type mismatch in AI-generated sample rows, or the table was never properly created.
 - **Phase Neon** (long-term, optional) — implement a `NeonBackend` behind `runAppQueryInSchema` if
   scale demands it.
+
+### Builder: project leaks between chats, scrolling, command noise (2026-12-15, not committed yet)
+
+Found while testing the GCP copy (the same code runs on Huawei). A fresh "startup landing page" came
+out titled "Golden Age Foundation — Project Cost Planner" (an older project), the AI tried to `cat`
+files from yet another project, the chat could not be scrolled while commands ran, and generation
+froze.
+
+- **Project state leaked into the next project.** The chat id, `description` (the project name)
+  and workbench files are module-level stores that only a page load resets. "Start new chat" does a
+  page load; the header logo, Overview/Settings "Back to app", Data "Go to app", the Overview and
+  Data project links, the company page's "New App" links and Sign Out did not. The new chat
+  inherited the old name, saved into the old chat record, and sent the old files to the AI. Fix:
+  `reloadDocument` on those links, Sign Out as a native form post, and a safety net
+  (`lib/persistence/staleChatGuard.ts`, called from `useChatHistory`) that reloads when the route
+  moves to another chat while the stores still hold one. **Projects opened before the fix may have
+  had a newer chat saved into them.**
+- **The chat could not be scrolled during generation.** The ResizeObserver snapped to the bottom on
+  every content change, cancelling an animated wheel scroll before its first scroll event, so
+  following never stopped and "Jump to latest" never appeared. `useSnapScroll` now stops following
+  on wheel-up / PageUp / touch / scrollbar press. The button moved above the composer (it was
+  centred on the page, over the preview).
+- **Command noise.** The system prompt listed `cat` / `ls` as available; it now says never to read
+  files with shell commands. Skipped commands are no longer shown as cards (one "Skipped N
+  commands" line instead), and long step lists show the latest 6 with "Show N earlier steps".
+- **The freeze.** The AI ran prose into a command (`cat x I'll continue…`); the apostrophe left a
+  quote open and the terminal waited forever. `hasUnclosedQuote` (`shell-commands.ts`) skips such
+  commands.
+- **Still open:** the preview's `Failed to resolve import "react-dom/client"`: the in-browser
+  package install did not finish. Not investigated yet.
 
 ### Builder reliability (2026-12-01 → 2026-12-03)
 

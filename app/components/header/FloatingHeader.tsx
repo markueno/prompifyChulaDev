@@ -116,7 +116,7 @@ export function FloatingHeader() {
       <div className="flex items-center gap-4 z-logo text-bolt-elements-textPrimary cursor-pointer">
         <div className="flex items-center gap-2">
           <div className="i-ph:sidebar-simple-duotone text-xl" />
-          <Link to="/app/" className="text-2xl font-semibold text-accent flex items-center">
+          <Link to="/app/" reloadDocument className="text-2xl font-semibold text-accent flex items-center">
             <img src="/prompify2.png" alt="Prompify" className="w-[40px] inline-block ml-1" />
           </Link>
         </div>

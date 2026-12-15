@@ -28,6 +28,7 @@ import {
   ensureChatIdForSave,
 } from '~/lib/snapshots/scheduleSnapshot';
 import { MODEL_REGEX, PROVIDER_REGEX } from '~/utils/constants';
+import { enterChatRoute } from './staleChatGuard';
 
 /*
  * Re-export so the `persistence/index.ts` barrel and direct imports from
@@ -269,6 +270,19 @@ export function useChatHistory() {
 
   useEffect(() => {
     activeRef.current = true;
+
+    /*
+     * A different chat than this page load has shown, reached without a page load: the stores still
+     * hold the previous project (its name, chat id and files). Reload so nothing carries over; the
+     * URL already points at the target. See staleChatGuard.ts.
+     */
+    const holdsPreviousState =
+      !!chatId.get() || !!description.get() || Object.keys(workbenchStore.files.get()).length > 0;
+
+    if (enterChatRoute(mixedId ?? '', holdsPreviousState)) {
+      window.location.reload();
+      return undefined;
+    }
 
     // Local ref for TypeScript narrowing — module-level const imports aren't narrowed.
     const _db = db;

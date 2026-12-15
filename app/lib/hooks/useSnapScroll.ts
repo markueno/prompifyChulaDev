@@ -21,6 +21,7 @@ export function useSnapScroll(options: ScrollOptions = {}) {
   const observerRef = useRef<ResizeObserver>();
   const animationFrameRef = useRef<number>();
   const lastScrollTopRef = useRef<number>(0);
+  const detachIntentRef = useRef<() => void>();
   const [isAtBottom, setIsAtBottom] = useState(true);
 
   const smoothScroll = useCallback(
@@ -104,6 +105,9 @@ export function useSnapScroll(options: ScrollOptions = {}) {
           if (autoScrollRef.current && scrollNodeRef.current) {
             snapToBottom();
             setIsAtBottom(true);
+          } else if (scrollNodeRef.current) {
+            // Not following: new content below the view is what "Jump to latest" is for.
+            setIsAtBottom(isScrolledToBottom(scrollNodeRef.current));
           }
         });
 
@@ -119,12 +123,78 @@ export function useSnapScroll(options: ScrollOptions = {}) {
         }
       }
     },
-    [snapToBottom]
+    [isScrolledToBottom, snapToBottom]
   );
 
   const scrollRef = useCallback(
     (node: HTMLDivElement | null) => {
+      // Detach whatever the previous node had; the ref is re-called on every render.
+      detachIntentRef.current?.();
+      detachIntentRef.current = undefined;
+
       if (node) {
+        /*
+         * Stop following the moment the user tries to move up, not when the scroll event arrives.
+         * While the AI streams, content grows every few milliseconds and the ResizeObserver snaps
+         * to the bottom on each change. A wheel or trackpad scroll is animated, so the snap landed
+         * before its first scroll event and cancelled it: the scroll position never went up, the
+         * scroll handler never saw "up", following never stopped, and the chat could not be
+         * scrolled at all while commands were running (nor did "Jump to latest" ever appear).
+         */
+        const stopFollowing = () => {
+          autoScrollRef.current = false;
+
+          if (animationFrameRef.current) {
+            cancelAnimationFrame(animationFrameRef.current);
+            animationFrameRef.current = undefined;
+          }
+
+          setIsAtBottom(isScrolledToBottom(node));
+        };
+        const onWheel = (event: WheelEvent) => {
+          if (event.deltaY < 0) {
+            stopFollowing();
+          }
+        };
+        // Typing in the composer (arrow keys move the caret there) or tapping it is not scrolling.
+        const inField = (target: EventTarget | null) =>
+          target instanceof HTMLElement &&
+          (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+        const onKeyDown = (event: KeyboardEvent) => {
+          if (!inField(event.target) && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
+            stopFollowing();
+          }
+        };
+
+        /*
+         * A press on the container itself is a press on its scrollbar (content covers the rest);
+         * clicks in the composer or on a message must not stop following.
+         */
+        const onMouseDown = (event: MouseEvent) => {
+          if (event.target === node) {
+            stopFollowing();
+          }
+        };
+
+        // A touch drag can go either way: stop on start, and the scroll handler resumes at the bottom.
+        const onTouchStart = (event: TouchEvent) => {
+          if (!inField(event.target)) {
+            stopFollowing();
+          }
+        };
+
+        node.addEventListener('wheel', onWheel, { passive: true });
+        node.addEventListener('touchstart', onTouchStart, { passive: true });
+        node.addEventListener('mousedown', onMouseDown);
+        node.addEventListener('keydown', onKeyDown);
+
+        detachIntentRef.current = () => {
+          node.removeEventListener('wheel', onWheel);
+          node.removeEventListener('touchstart', onTouchStart);
+          node.removeEventListener('mousedown', onMouseDown);
+          node.removeEventListener('keydown', onKeyDown);
+        };
+
         onScrollRef.current = () => {
           const { scrollTop } = node;
 

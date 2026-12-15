@@ -1,9 +1,10 @@
 import { useStore } from '@nanostores/react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { computed } from 'nanostores';
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { createHighlighter, type BundledLanguage, type BundledTheme, type HighlighterGeneric } from 'shiki';
 import type { ActionState } from '~/lib/runtime/action-runner';
+import { shouldSkipShellCommand } from '~/lib/runtime/shell-commands';
 import { workbenchStore } from '~/lib/stores/workbench';
 import { classNames } from '~/utils/classNames';
 import { cubicEasingFn } from '~/utils/easings';
@@ -160,17 +161,43 @@ function openArtifactInWorkbench(filePath: any) {
   workbenchStore.setSelectedFile(`${WORK_DIR}/${filePath}`);
 }
 
-const ActionList = memo(({ actions }: ActionListProps) => {
+/** Above this many steps, only the latest are shown until the user asks for the rest. */
+const VISIBLE_STEPS = 6;
+
+/*
+ * Commands the builder skips (they only read files, whose output the AI never sees, or they are
+ * malformed) are not listed: a reply with forty of them buried the chat in "Run command" cards that
+ * did nothing. They are counted on one line instead.
+ */
+const isSkippedCommand = (action: ActionState) =>
+  action.type === 'shell' && action.content.trim() !== '' && shouldSkipShellCommand(action.content);
+
+const ActionList = memo(({ actions: allActions }: ActionListProps) => {
+  const [showAll, setShowAll] = useState(false);
+  const actions = useMemo(() => allActions.filter(action => !isSkippedCommand(action)), [allActions]);
+  const skipped = allActions.length - actions.length;
+  const hidden = showAll ? 0 : Math.max(0, actions.length - VISIBLE_STEPS);
+  const shown = hidden > 0 ? actions.slice(hidden) : actions;
+
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
+      {hidden > 0 && (
+        <button
+          type="button"
+          onClick={() => setShowAll(true)}
+          className="mb-2.5 text-xs font-medium text-bolt-elements-textSecondary hover:text-bolt-elements-textPrimary hover:underline"
+        >
+          Show {hidden} earlier {hidden === 1 ? 'step' : 'steps'}
+        </button>
+      )}
       <ul className="list-none space-y-2.5">
-        {actions.map((action, index) => {
+        {shown.map((action, index) => {
           const { status, type, content } = action;
-          const isLast = index === actions.length - 1;
+          const isLast = index === shown.length - 1;
 
           return (
             <motion.li
-              key={index}
+              key={hidden + index}
               variants={actionVariants}
               initial="hidden"
               animate="visible"
@@ -243,6 +270,11 @@ const ActionList = memo(({ actions }: ActionListProps) => {
           );
         })}
       </ul>
+      {skipped > 0 && (
+        <p className="mt-2.5 text-xs text-bolt-elements-textTertiary">
+          Skipped {skipped} {skipped === 1 ? 'command' : 'commands'} that only looked at files.
+        </p>
+      )}
     </motion.div>
   );
 });
