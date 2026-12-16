@@ -80,7 +80,10 @@ Also do not delete `app/utils/process-shim.ts` (present, verified) — see
 
 | | |
 |---|---|
-| Host | Huawei VM `159.138.244.247` — live `prompify.com` |
+| Host | **GCP VM `prompify-vm`**, project `prompify-prod`, `asia-southeast1` (Singapore), `e2-standard-2` (2 vCPU / 8 GB + 4 GB swap), 50 GB balanced disk, Ubuntu 24.04, static IP **`136.85.6.42`**. Live since **2026-12-15**. SSH: console → VM instances → SSH, then `sudo -i` |
+| Old host | Huawei VM `159.138.244.247`. Since 2026-12-15 it only runs `prompify-forward` (nginx `stream` passthrough of 80/443 to the GCP IP, config `/root/forward.conf`) for clients still resolving the old A record. Its app, cron, backup, nginx and certbot are stopped. To be stopped ~2 days after the NameSilo change (done 2026-12-15), deleted ~a week later |
+| Object storage | Moving from Huawei OBS `prompify-snapshots` to GCS bucket **`prompify-snaps`** (asia-southeast1, uniform access, CORS = the OBS rules) through its S3-compatible API with an HMAC key (`S3_ENDPOINT=https://storage.googleapis.com`, `S3_REGION=us-east-1`). The OBS settings are kept in `.env.obs-backup` on the VM for rollback. Copy tool: rclone from rclone.org (Ubuntu's 1.60 does not know the GCS provider and every upload fails with `InvalidArgument`); remotes `obs` and `gcs` in `/root/.config/rclone/rclone.conf` hold keys |
+| Backups | `BACKUP_PREFIX=backups-gcp` in the VM's `.env`. Huawei's history stays under `backups/` in OBS and was not copied |
 | Repo path | `~/prompifyChulaDev` (root's home, so `/root/prompifyChulaDev`) |
 | Deployed branch | local **`EulerOS`**, reset onto `origin/feat/persistence-on-euleros` |
 | Remote | `github.com/markueno/prompifyChulaDev`. Found **public** on 2026-12-11 (an anonymous clone worked); only markueno can make it private. Servers clone over HTTPS with no saved credentials |
