@@ -63,7 +63,8 @@ export function useMessageParser() {
         const newParsedContent = messageParser.parse(
           message.id,
           extractTextContent(message),
-          message.role === 'assistant'
+          message.role === 'assistant',
+          !isLoading || index < messages.length - 1
         );
         setParsedMessages(prevParsed => ({
           ...prevParsed,

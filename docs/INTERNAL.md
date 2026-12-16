@@ -1327,7 +1327,24 @@ cost and attack surface for zero benefit. Removing it means dropping the service
 - **Phase Neon** (long-term, optional) — implement a `NeonBackend` behind `runAppQueryInSchema` if
   scale demands it.
 
-### Builder: project leaks between chats, scrolling, command noise (2026-12-15, not committed yet)
+### Builder: replies in DeepSeek tool-call markup; old favicon (2026-12-16)
+
+- **Replies showed `<｜｜DSML｜｜ calls>` text and nothing happened.** DeepSeek V4 Flash sometimes
+  writes its steps in its own tool-call markup ("DSML") instead of `<boltAction>`. The builder did
+  not understand it, so the markup was shown raw and nothing ran; often the call held only the file
+  name and no content. Once one such reply was in the history the model copied it in every following
+  reply. `lib/runtime/dsml.ts` (`normalizeDsml`) turns complete calls into `<boltAction>` tags and
+  calls that cannot run into a short note. It runs on AI replies before the chat parser (an
+  unfinished block is held back while streaming), on the history in `api.chat.ts` before it goes back
+  to the model, and in `onFinish`: a reply with calls that could not run gets one automatic redo
+  (`DSML_RETRY_PROMPT`, appended to the same message). The system prompt now says never to write
+  tool-call markup. Old chats show the note instead of the markup.
+- **The purple lightning favicon came back on reload / freeze / error pages.** Pages link
+  `/prompify1.png`, but browsers also fetch `/favicon.ico` on their own, and that (and the unused
+  `favicon.svg`) were still the original project's icon. `favicon.ico` is now the Prompify logo;
+  `favicon.svg` is deleted. Browsers cache favicons, so a hard reload may be needed to see it.
+
+### Builder: project leaks between chats, scrolling, command noise (2026-12-15)
 
 Found while testing the GCP copy (the same code runs on Huawei). A fresh "startup landing page" came
 out titled "Golden Age Foundation — Project Cost Planner" (an older project), the AI tried to `cat`

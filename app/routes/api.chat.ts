@@ -1,7 +1,8 @@
 import { json, type ActionFunctionArgs } from '@remix-run/cloudflare';
 import { createDataStream, generateId } from 'ai';
 import { MAX_RESPONSE_SEGMENTS, type FileMap } from '~/lib/.server/llm/constants';
-import { CONTINUE_PROMPT } from '~/lib/common/prompts/prompts';
+import { CONTINUE_PROMPT, DSML_RETRY_PROMPT } from '~/lib/common/prompts/prompts';
+import { normalizeDsml } from '~/lib/runtime/dsml';
 import { streamText, type Messages, type StreamingOptions } from '~/lib/.server/llm/stream-text';
 import type { IProviderSetting } from '~/types/model';
 import { createScopedLogger } from '~/utils/logger';
@@ -67,6 +68,16 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
     metadata?: any;
   }>();
   const { messages, files, promptId, customPrompt, contextOptimization, chatId, urlId, description, metadata } = body;
+
+  /*
+   * Replies the model wrote in DeepSeek's own tool-call markup are sent back in the builder's format
+   * (see dsml.ts): left as they were, the model copied that markup in every following reply.
+   */
+  for (const message of messages) {
+    if (message.role === 'assistant' && typeof message.content === 'string') {
+      message.content = normalizeDsml(message.content).text;
+    }
+  }
 
   const user = await optionalAuth(request, context);
 
@@ -263,6 +274,9 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
    */
   let continuations = 0;
 
+  // Whether the model was already asked once to redo a reply it wrote in DeepSeek's markup.
+  let dsmlRetried = false;
+
   // The reply so far, across continuations — kept on the server when the model finishes.
   const replySegments: string[] = [];
 
@@ -452,6 +466,61 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
 
             replySegments.push(content);
 
+            const lastUserMessage = messages.filter(x => x.role == 'user').slice(-1)[0];
+
+            // Asks the model for more of the same reply; what it writes is appended to this message.
+            const continueReply = async (prompt: string) => {
+              const { model, provider } = extractPropertiesFromMessage(lastUserMessage);
+              messages.push({ id: generateId(), role: 'assistant', content: normalizeDsml(content).text });
+              messages.push({
+                id: generateId(),
+                role: 'user',
+                content: `[Model: ${model}]\n\n[Provider: ${provider}]\n\n${prompt}`,
+              });
+
+              const result = await streamText({
+                messages,
+                env: context.cloudflare?.env,
+                options,
+                apiKeys,
+                files,
+                providerSettings,
+                promptId,
+                customPrompt,
+                contextOptimization,
+                contextFiles: filteredFiles,
+                summary,
+                messageSliceId,
+                chatId,
+              });
+
+              result.mergeIntoDataStream(dataStream);
+
+              (async () => {
+                for await (const part of result.fullStream) {
+                  if (part.type === 'error') {
+                    const error: any = part.error;
+                    logger.error(`${error}`);
+
+                    return;
+                  }
+                }
+              })();
+            };
+
+            /*
+             * The model wrote steps in DeepSeek's own tool-call markup that could not be turned into
+             * actions (usually: a file name with no content), so nothing of them ran. Ask once for the
+             * same work again in the builder's format; the chat shows a note in place of the markup.
+             */
+            if (finishReason !== 'length' && !dsmlRetried && normalizeDsml(content).skipped > 0) {
+              dsmlRetried = true;
+              logger.warn('Reply used DeepSeek tool-call markup that could not run; asking the model to redo it');
+              await continueReply(DSML_RETRY_PROMPT);
+
+              return;
+            }
+
             if (finishReason !== 'length') {
               const totalTokens = cumulativeUsage.totalTokens;
 
@@ -527,43 +596,7 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
 
             logger.info(`Reached max token limit: Continuing message (${switchesLeft} switches left)`);
 
-            const lastUserMessage = messages.filter(x => x.role == 'user').slice(-1)[0];
-            const { model, provider } = extractPropertiesFromMessage(lastUserMessage);
-            messages.push({ id: generateId(), role: 'assistant', content });
-            messages.push({
-              id: generateId(),
-              role: 'user',
-              content: `[Model: ${model}]\n\n[Provider: ${provider}]\n\n${CONTINUE_PROMPT}`,
-            });
-
-            const result = await streamText({
-              messages,
-              env: context.cloudflare?.env,
-              options,
-              apiKeys,
-              files,
-              providerSettings,
-              promptId,
-              customPrompt,
-              contextOptimization,
-              contextFiles: filteredFiles,
-              summary,
-              messageSliceId,
-              chatId,
-            });
-
-            result.mergeIntoDataStream(dataStream);
-
-            (async () => {
-              for await (const part of result.fullStream) {
-                if (part.type === 'error') {
-                  const error: any = part.error;
-                  logger.error(`${error}`);
-
-                  return;
-                }
-              }
-            })();
+            await continueReply(CONTINUE_PROMPT);
 
             return;
           },

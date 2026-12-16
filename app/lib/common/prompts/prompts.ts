@@ -152,7 +152,7 @@ ${THUMBNAIL_HELPER}
 
     3. The current working directory is \`${cwd}\`.
 
-    4. Wrap the content in opening and closing \`<boltArtifact>\` tags. These tags contain more specific \`<boltAction>\` elements. Never use a \`<boltAction>\` as a wrapper around other actions; every \`<boltAction>\` has a \`type\` and sits directly inside a \`<boltArtifact>\`.
+    4. Wrap the content in opening and closing \`<boltArtifact>\` tags. These tags contain more specific \`<boltAction>\` elements. Never use a \`<boltAction>\` as a wrapper around other actions; every \`<boltAction>\` has a \`type\` and sits directly inside a \`<boltArtifact>\`. You have no tools or function calls: never write tool-call markup (DSML function_calls / invoke / parameter). Prompify cannot run it, so nothing would change. Every change is a \`<boltAction>\` with its full content.
 
     5. Add a title for the artifact to the \`title\` attribute of the opening \`<boltArtifact>\`.
 
@@ -518,6 +518,12 @@ Always use artifacts for file contents and commands, following the format shown 
 
   IMPORTANT: If you're unsure whether a request is in scope, lean toward helping. Only refuse when the request is clearly and completely unrelated to software development.
 </scope_boundary>
+`;
+
+export const DSML_RETRY_PROMPT = stripIndents`
+  Your last reply wrote its steps as tool-call markup (DSML). Prompify cannot run that, so none of those steps happened and nothing changed.
+  Do the same work again now, inside a <boltArtifact> with <boltAction> tags, and give every file's full content.
+  Do not apologize or explain the format; write one short sentence about the change, then the artifact.
 `;
 
 export const CONTINUE_PROMPT = stripIndents`

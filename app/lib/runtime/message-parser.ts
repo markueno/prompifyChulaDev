@@ -2,6 +2,7 @@ import type { ActionType, BoltAction, BoltActionData, DataAction, FileAction, Sh
 import type { BoltArtifactData } from '~/types/artifact';
 import { createScopedLogger } from '~/utils/logger';
 import { unreachable } from '~/utils/unreachable';
+import { normalizeDsml } from './dsml';
 
 const ARTIFACT_TAG_OPEN = '<boltArtifact';
 const ARTIFACT_TAG_CLOSE = '</boltArtifact>';
@@ -95,8 +96,12 @@ export class StreamingMessageParser {
    * <boltArtifact>. A user message can legitimately contain such text (the wizard prompt tells the
    * AI to "create them in ONE <boltAction type="data">"); parsing that as an action hid the rest of
    * the message and named the project after the placeholder card.
+   *
+   * `complete`: the reply has finished streaming. A reply's tool calls in DeepSeek's own markup are
+   * turned into <boltAction> tags first (see dsml.ts); while it streams, an unfinished one is held back.
    */
-  parse(messageId: string, input: string, fromAssistant = false) {
+  parse(messageId: string, rawInput: string, fromAssistant = false, complete = false) {
+    const input = fromAssistant ? normalizeDsml(rawInput, complete).text : rawInput;
     let state = this.#messages.get(messageId);
 
     if (!state) {
