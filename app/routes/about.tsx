@@ -89,7 +89,7 @@ const TEAM: TeamMember[] = [
  * The one team photo. Leave empty to render the upload placeholder; set it to a path under
  * /public (e.g. '/team/group.jpg') and the real image takes over. Nothing else needs changing.
  */
-const TEAM_PHOTO = '';
+const TEAM_PHOTO = '/teampic.jpeg';
 
 const FAQS = [
   {
@@ -551,7 +551,14 @@ export default function About() {
             {/* One group photo. Placeholder until TEAM_PHOTO points at a real file. */}
             <div className="mt-8 overflow-hidden rounded-2xl" style={glass}>
               {TEAM_PHOTO ? (
-                <img src={TEAM_PHOTO} alt="The Prompify team" className="aspect-[16/9] w-full object-cover" />
+                <img
+                  src={TEAM_PHOTO}
+                  alt="The Prompify team at Victoria Harbour, Hong Kong"
+                  width={1152}
+                  height={864}
+                  loading="lazy"
+                  className="aspect-[16/9] w-full object-cover"
+                />
               ) : (
                 <div className="flex aspect-[16/9] w-full flex-col items-center justify-center gap-3 border-2 border-dashed border-white/15 bg-black/20 text-center">
                   <svg
