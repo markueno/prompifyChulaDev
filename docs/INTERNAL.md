@@ -1390,8 +1390,19 @@ UTC: `docker logs --since 4h -t prompify-app 2>&1 | grep client-trace`, filtered
   typed; a long-running command (start actions, auto-start, restarts, and shell actions that end in a
   dev server, `isDevServerCommand`) is stopped by the next command, but anything else (installs) is
   left to finish, and is only stopped after 10 minutes of blocking the line. Tests:
-  `utils/shell.spec.ts` (fake jsh). **Still open: (2)–(6)**, to be done one at a time, each checked
+  `utils/shell.spec.ts` (fake jsh). **Still open: (3)–(6)**, to be done one at a time, each checked
   against the trace after deploying.
+- **Fixed (2) and the ~57 s before anything ran, 2026-12-17.** The opening path is now traced
+  (`chat-load`, `snapshot-load`, `snapshot-restore`, `snapshot-flag`, `reloaded-messages`,
+  `file-replay`, `restore-skipped-steps`, `restore-start`). It showed the chat loaded **twice**: the
+  sidebar (`Menu.client.tsx`) also called `useChatHistory()`, whose effect loads the route's chat;
+  its load started 0.2 s after the first had mounted snapshot v19, switched the "old file writes are
+  skipped" flag off, and the old file writes then ran one by one while its own (second) mount took
+  48 s. Only the chat loads now (`useChatHistory({ load: false })` in the sidebar). And when the
+  files came from the snapshot, old shell / start / data / build steps of reloaded messages are
+  skipped too (`WorkbenchStore._runAction`); the app is started once afterwards with the latest
+  start command (`#scheduleRestoreStart` → `ActionRunner.startAppAfterRestore`: kit switch, install
+  if `node_modules` is missing, dev server). Without a snapshot everything still replays.
 - **Auto-fix no longer handles network errors.** The AI was asked twice to "fix the code" for a
   failed download; it retried the install, deleted the lock file and guessed package names.
   `lib/runtime/network-errors.ts` (`isNetworkError`) makes `Chat.client.tsx` skip auto-fix for those,

@@ -64,6 +64,11 @@ export class WorkbenchStore {
   #restoredFromSnapshot = false;
   #tracedFileReplay = false;
 
+  // Fix B (reopen): the latest start command among the skipped old steps, and how many were skipped.
+  #restoreStartCommand = 'npm run dev';
+  #skippedOldSteps = 0;
+  #restoreStartScheduled = false;
+
   artifacts: Artifacts = import.meta.hot?.data.artifacts ?? map({});
 
   showWorkbench: WritableAtom<boolean> = import.meta.hot?.data.showWorkbench ?? atom(false);
@@ -446,6 +451,51 @@ export class WorkbenchStore {
     }
 
     this.#restoredFromSnapshot = value;
+
+    if (value) {
+      this.#scheduleRestoreStart();
+    }
+  }
+
+  /*
+   * Starts the app once after a snapshot restore, when the chat's old steps have gone through the
+   * queue (skipped). The messages are handed to the chat after the mount and parsed on its next
+   * render, so wait until the queue has stayed empty for a moment rather than for one tick.
+   */
+  #scheduleRestoreStart() {
+    if (this.#restoreStartScheduled) {
+      return;
+    }
+
+    this.#restoreStartScheduled = true;
+
+    void (async () => {
+      let queue: Promise<void>;
+
+      do {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        queue = this.#globalExecutionQueue;
+        await this.whenActionsIdle();
+      } while (queue !== this.#globalExecutionQueue);
+
+      if (this.#previewsStore.previews.get().length > 0) {
+        return;
+      }
+
+      trace('restore-skipped-steps', `${this.#skippedOldSteps} old shell / start / data steps not run again`);
+
+      const runner = new ActionRunner(
+        webcontainer,
+        () => this.boltTerminal,
+        alert => this.enqueueAlert(alert),
+        this.#previewsStore
+      );
+      const failure = await runner.startAppAfterRestore(this.#restoreStartCommand);
+
+      if (failure) {
+        this.enqueueAlert(failure);
+      }
+    })().catch(error => console.warn('Could not start the app after the snapshot restore', error));
   }
 
   /*
@@ -623,6 +673,27 @@ export class WorkbenchStore {
      */
     if (this.#restoredFromSnapshot && data.action.type === 'file' && this.#reloadedMessages.has(messageId)) {
       artifact.runner.actions.setKey(data.actionId, { ...action, status: 'complete', executed: true });
+      return;
+    }
+
+    /*
+     * Reopening a project restored from its snapshot: the files are already there, so the chat's
+     * old shell, start, data and build steps are not run again either. They used to replay in full
+     * on every reopen: every install variant the AI ever tried, one-off test commands, table
+     * creation, and one `npm run dev` per start action, each stopped by the next step (production
+     * trace, 2026-12-17: 14 commands, the app started and stopped 5 times). The app is started once
+     * instead, with the latest start command (scheduleRestoreStart). Without a snapshot (message
+     * replay) everything still runs, as the files have to be rebuilt.
+     */
+    if (this.#restoredFromSnapshot && data.action.type !== 'file' && this.#reloadedMessages.has(messageId)) {
+      artifact.runner.actions.setKey(data.actionId, { ...action, status: 'complete', executed: true });
+
+      if (data.action.type === 'start' && data.action.content.trim()) {
+        this.#restoreStartCommand = data.action.content.trim();
+      }
+
+      this.#skippedOldSteps++;
+
       return;
     }
 

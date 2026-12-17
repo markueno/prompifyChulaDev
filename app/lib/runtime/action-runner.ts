@@ -950,6 +950,48 @@ export class ActionRunner {
     }
   }
 
+  /*
+   * Reopening a project whose files came from its saved snapshot (see WorkbenchStore._runAction):
+   * the chat's old shell / start / data steps are skipped, so start the app once here: point old
+   * kit dependencies at npm, install when node_modules is missing, then run the project's latest
+   * start command. Returns the failure for the caller to show (this runner's own alerts would be
+   * filtered out as belonging to an old message).
+   */
+  async startAppAfterRestore(command: string): Promise<ActionAlert | undefined> {
+    const webcontainer = await this.#webcontainer;
+
+    try {
+      await webcontainer.fs.readFile('package.json', 'utf-8');
+    } catch {
+      trace('restore-start', 'no package.json: nothing to start');
+      return undefined;
+    }
+
+    const shell = this.#shellTerminal();
+    await shell.ready();
+
+    if (!shell || !shell.terminal || !shell.process) {
+      return undefined;
+    }
+
+    trace('restore-start', command.slice(0, 80));
+
+    const installResp = await this.#installDependenciesIfMissing(shell);
+
+    if (installResp && installResp.exitCode !== 0) {
+      return {
+        type: 'error',
+        title: 'Dev Server Failed',
+        description: 'Dependency installation failed (auto-install before start)',
+        content: installResp.output || 'No output available',
+      };
+    }
+
+    await this.#runDevServer(command);
+
+    return undefined;
+  }
+
   /** When the dev server was restarted after dying on its own, for the rate limit below. */
   #devServerRestarts: number[] = [];
 

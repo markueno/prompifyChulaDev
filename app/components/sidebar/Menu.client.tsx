@@ -78,7 +78,8 @@ export const Menu = () => {
    */
   const showSettings = !isSettingsHidden() && loaderData?.user?.isSuperadmin === true;
 
-  const { duplicateCurrentChat, exportChat } = useChatHistory();
+  // Only the chat loads the chat; the sidebar just needs duplicate / export (see UseChatHistoryOptions).
+  const { duplicateCurrentChat, exportChat } = useChatHistory({ load: false });
   const menuRef = useRef<HTMLDivElement>(null);
   const [list, setList] = useState<ChatHistoryItem[]>([]);
   const [open, setOpen] = useState(false);

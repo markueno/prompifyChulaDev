@@ -238,7 +238,18 @@ export const chatMetadata = atom<IChatMetadata | undefined>(undefined);
 
 const persistenceEnabled = !import.meta.env.VITE_DISABLE_PERSISTENCE;
 
-export function useChatHistory() {
+export interface UseChatHistoryOptions {
+  /*
+   * Load the chat of the current route (mount its snapshot, set the stores, hand its messages to the
+   * chat). Only the chat itself may do that. The sidebar also used this hook (for duplicate / export)
+   * and loaded the chat a second time 0.2 s after the first: its load switched the "old file writes
+   * are skipped" flag off again, so every reopen re-wrote all files one by one (~57 s, production
+   * trace 2026-12-17).
+   */
+  load?: boolean;
+}
+
+export function useChatHistory({ load = true }: UseChatHistoryOptions = {}) {
   // Local ref for TypeScript narrowing (module-level const imports aren't narrowed)
   const _hookDb = db;
 
@@ -279,6 +290,10 @@ export function useChatHistory() {
   const lastPersistSignatureRef = useRef('');
 
   useEffect(() => {
+    if (!load) {
+      return undefined;
+    }
+
     activeRef.current = true;
 
     /*
@@ -506,7 +521,7 @@ export function useChatHistory() {
     return () => {
       activeRef.current = false;
     };
-  }, [activeProjectId, mixedId, user?.id, searchParams, navigate]);
+  }, [load, activeProjectId, mixedId, user?.id, searchParams, navigate]);
 
   /*
    * Delegates to the shared single-flight allocator so a concurrent workbench save
