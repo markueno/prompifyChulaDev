@@ -2,7 +2,7 @@ import type { WebContainer, WebContainerProcess } from '@webcontainer/api';
 import type { ITerminal } from '~/types/terminal';
 import { withResolvers } from './promises';
 import { atom } from 'nanostores';
-import { traceStart } from '~/lib/diagnostics/clientTrace';
+import { trace, traceStart } from '~/lib/diagnostics/clientTrace';
 
 export async function newShellProcess(webcontainer: WebContainer, terminal: ITerminal) {
   const args: string[] = [];
@@ -55,6 +55,70 @@ export async function newShellProcess(webcontainer: WebContainer, terminal: ITer
 
 export type ExecutionResult = { output: string; exitCode: number } | undefined;
 
+export interface ExecuteOptions {
+  /*
+   * The command keeps running until it is stopped (the dev server). A command that arrives while it
+   * runs stops it (Ctrl+C) and takes its place. Any other command — an install, a build — is left
+   * to finish, and later commands wait for it in line.
+   */
+  longRunning?: boolean;
+}
+
+/*
+ * jsh (started with --osc) reports its state as `ESC ] 654 ; name[=a:b] BEL`: `prompt` when it waits
+ * for input, `exit=<x>:<exit code>` when a command ended, `interactive` once at start.
+ */
+const OSC_PATTERN = /\x1b\]654;([^\x07=]+)=?((-?\d+):(\d+))?\x07/g;
+
+export interface OscEvent {
+  name: string;
+  exitCode?: number;
+}
+
+/** Every jsh state report in a piece of terminal output, in order (a piece often holds several). */
+export function parseOscEvents(text: string): OscEvent[] {
+  const events: OscEvent[] = [];
+
+  for (const match of text.matchAll(OSC_PATTERN)) {
+    events.push(match[1] === 'exit' ? { name: 'exit', exitCode: parseInt(match[4] ?? '0', 10) } : { name: match[1] });
+  }
+
+  return events;
+}
+
+/*
+ * How long a command waits for a non-long-running one ahead of it before stopping it anyway (a
+ * command that hangs, e.g. one waiting for a "y/n" answer nobody gives). Slow installs take minutes.
+ */
+const MAX_WAIT_FOR_PREVIOUS_MS = 10 * 60_000;
+
+// After Ctrl+C, how long to wait for the prompt before trying again.
+const PROMPT_WAIT_MS = 10_000;
+
+interface RunningCommand {
+  label: string;
+  longRunning: boolean;
+  abort?: () => void;
+  interrupted?: boolean;
+  output: string;
+  finish: (result: ExecutionResult) => void;
+}
+
+/*
+ * The terminal Prompify runs its commands in (installs, the dev server, the AI's shell actions).
+ *
+ * It used to let every caller read the terminal's output itself to find out when its command ended.
+ * Several callers read at the same time (the running dev server, the next action, the auto-start of
+ * the dev server, its restart), each piece of output went to only one of them, and only the first
+ * state report in a piece was looked at. "Command ended" and "ready for input" reports were lost or
+ * landed with the wrong caller: commands were reported finished after 0 ms with another command's
+ * exit code, commands were typed into a terminal that was still busy (the garbled
+ * `npm ru dev❯ npm ru de❯` lines), and four callers once waited 9 minutes for a report another caller
+ * had already taken (seen in production, 2026-12-16).
+ *
+ * Now one loop reads the output and handles every report in it; commands run one at a time, in the
+ * order they were asked for, and each is typed only once the terminal shows its prompt.
+ */
 export class BoltShell {
   #initialized: (() => void) | undefined;
   #readyPromise: Promise<void>;
@@ -63,7 +127,14 @@ export class BoltShell {
   executionState = atom<
     { sessionId: string; active: boolean; executionPrms?: Promise<any>; abort?: () => void } | undefined
   >();
-  #outputStream: ReadableStreamDefaultReader<string> | undefined;
+
+  #generation = 0;
+  #atPrompt = false;
+  #promptWaiters: Array<() => void> = [];
+  #interactiveWaiters: Array<() => void> = [];
+  #running: RunningCommand | undefined;
+  #queue: Promise<unknown> = Promise.resolve();
+  #waiting = 0;
 
   constructor() {
     this.#readyPromise = new Promise(resolve => {
@@ -76,12 +147,26 @@ export class BoltShell {
   }
 
   async init(webcontainer: WebContainer, terminal: ITerminal) {
-    this.#terminal = terminal;
-
     const { process, output } = await this.newBoltShellProcess(webcontainer, terminal);
+    await this.attach(process, output.getReader(), terminal);
+  }
+
+  /** Starts reading a jsh process's output. Separate from init() so tests can give a fake process. */
+  async attach(process: WebContainerProcess, reader: ReadableStreamDefaultReader<string>, terminal: ITerminal) {
+    const generation = ++this.#generation;
+
+    // A command that was running in a previous shell will never get its exit report.
+    this.#running?.finish({ output: this.#running.output, exitCode: -1 });
+    this.#running = undefined;
+    this.#atPrompt = false;
+
+    this.#terminal = terminal;
     this.#process = process;
-    this.#outputStream = output.getReader();
-    await this.waitTillOscCode('interactive');
+
+    const interactive = new Promise<void>(resolve => this.#interactiveWaiters.push(resolve));
+    void this.#readOutput(reader, generation);
+    await interactive;
+
     this.#initialized?.();
   }
 
@@ -93,42 +178,170 @@ export class BoltShell {
     return this.#process;
   }
 
-  async executeCommand(sessionId: string, command: string, abort?: () => void): Promise<ExecutionResult> {
+  async #readOutput(reader: ReadableStreamDefaultReader<string>, generation: number) {
+    while (generation === this.#generation) {
+      let chunk: ReadableStreamReadResult<string>;
+
+      try {
+        chunk = await reader.read();
+      } catch {
+        return;
+      }
+
+      if (chunk.done || generation !== this.#generation) {
+        return;
+      }
+
+      this.#handleOutput(chunk.value ?? '');
+    }
+  }
+
+  #handleOutput(text: string) {
+    if (this.#running) {
+      this.#running.output += text;
+    }
+
+    for (const event of parseOscEvents(text)) {
+      if (event.name === 'interactive') {
+        this.#interactiveWaiters.splice(0).forEach(resolve => resolve());
+      } else if (event.name === 'exit') {
+        const running = this.#running;
+
+        if (running) {
+          this.#running = undefined;
+          running.finish({ output: running.output, exitCode: event.exitCode ?? 0 });
+        }
+      } else if (event.name === 'prompt') {
+        this.#atPrompt = true;
+        this.#promptWaiters.splice(0).forEach(resolve => resolve());
+      }
+    }
+  }
+
+  #waitForPrompt(timeoutMs: number): Promise<boolean> {
+    if (this.#atPrompt) {
+      return Promise.resolve(true);
+    }
+
+    return new Promise(resolve => {
+      const onPrompt = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.#promptWaiters = this.#promptWaiters.filter(waiter => waiter !== onPrompt);
+        resolve(false);
+      }, timeoutMs);
+
+      this.#promptWaiters.push(onPrompt);
+    });
+  }
+
+  /** Resolves true on the next prompt report from now on (false after the timeout). */
+  #waitForNextPrompt(timeoutMs: number): Promise<boolean> {
+    this.#atPrompt = false;
+
+    return this.#waitForPrompt(timeoutMs);
+  }
+
+  #interrupt() {
+    const running = this.#running;
+
+    if (!running || running.interrupted) {
+      return;
+    }
+
+    running.interrupted = true;
+    running.abort?.();
+    this.#terminal?.input('\x03');
+  }
+
+  async executeCommand(
+    sessionId: string,
+    command: string,
+    abort?: () => void,
+    options: ExecuteOptions = {}
+  ): Promise<ExecutionResult> {
     if (!this.process || !this.terminal) {
       return undefined;
     }
 
-    const state = this.executionState.get();
+    const label = command.trim().slice(0, 80);
+    const waitDone = traceStart('shell-wait-prompt', label);
 
-    if (state?.active && state.abort) {
-      state.abort();
+    // A dev server never ends by itself: stop it now so this command (and any queued before it) can run.
+    if (this.#running?.longRunning) {
+      this.#interrupt();
+    }
+
+    // Anything else ahead of us is left to finish, but not forever.
+    const waitLimit = setTimeout(() => {
+      if (this.#running) {
+        trace('shell-stop-stuck', this.#running.label);
+        this.#interrupt();
+      }
+    }, MAX_WAIT_FOR_PREVIOUS_MS);
+
+    this.#waiting++;
+
+    const turn = this.#queue.then(() => this.#run(sessionId, command, label, abort, options, waitDone, waitLimit));
+    this.#queue = turn.catch(() => undefined);
+
+    return turn;
+  }
+
+  async #run(
+    sessionId: string,
+    command: string,
+    label: string,
+    abort: (() => void) | undefined,
+    options: ExecuteOptions,
+    waitDone: (outcome?: string) => void,
+    waitLimit: ReturnType<typeof setTimeout>
+  ): Promise<ExecutionResult> {
+    clearTimeout(waitLimit);
+    this.#waiting--;
+
+    if (!this.#terminal) {
+      waitDone('no terminal');
+      return undefined;
     }
 
     /*
-     * interrupt the current execution
-     *  this.#shellInputStream?.write('\x03');
+     * Never type into a busy line: let the previous command's prompt arrive, then press Ctrl+C (it
+     * stops anything typed by hand and clears half-typed input) and wait for the prompt that answers
+     * it. Anything jsh reports about that Ctrl+C arrives before that prompt, so it cannot be taken
+     * for this command's result.
      */
-    const label = command.trim().slice(0, 80);
-    const promptWaitDone = traceStart('shell-wait-prompt', label);
+    await this.#waitForPrompt(2_000);
 
-    this.terminal.input('\x03');
-    await this.waitTillOscCode('prompt');
+    let atPrompt = false;
 
-    if (state && state.executionPrms) {
-      await state.executionPrms;
+    for (let attempt = 0; !atPrompt && attempt < 3; attempt++) {
+      const nextPrompt = this.#waitForNextPrompt(PROMPT_WAIT_MS);
+      this.#terminal.input('\x03');
+      atPrompt = await nextPrompt;
     }
 
-    promptWaitDone();
+    waitDone(atPrompt ? undefined : 'no prompt, typing anyway');
 
-    //start a new execution
-    this.terminal.input(command.trim() + '\n');
+    const finished = new Promise<ExecutionResult>(resolve => {
+      this.#running = { label, longRunning: !!options.longRunning, abort, output: '', finish: resolve };
+    });
 
-    //wait for the execution to finish
+    this.#atPrompt = false;
+    this.executionState.set({ sessionId, active: true, executionPrms: finished, abort });
+
     const commandDone = traceStart('shell-command', label);
-    const executionPromise = this.getCurrentExecutionResult();
-    this.executionState.set({ sessionId, active: true, executionPrms: executionPromise, abort });
+    this.#terminal.input(command.trim() + '\n');
 
-    const resp = await executionPromise;
+    // Commands already wait behind this dev server: it would only block them, so stop it again.
+    if (options.longRunning && this.#waiting > 0) {
+      this.#interrupt();
+    }
+
+    const resp = await finished;
+
     this.executionState.set({ sessionId, active: false });
     commandDone(`exit=${resp?.exitCode}`);
 
@@ -191,46 +404,6 @@ export class BoltShell {
     await jshReady.promise;
 
     return { process, output: internalOutput };
-  }
-
-  async getCurrentExecutionResult(): Promise<ExecutionResult> {
-    const { output, exitCode } = await this.waitTillOscCode('exit');
-    return { output, exitCode };
-  }
-
-  async waitTillOscCode(waitCode: string) {
-    let fullOutput = '';
-    let exitCode: number = 0;
-
-    if (!this.#outputStream) {
-      return { output: fullOutput, exitCode };
-    }
-
-    const tappedStream = this.#outputStream;
-
-    while (true) {
-      const { value, done } = await tappedStream.read();
-
-      if (done) {
-        break;
-      }
-
-      const text = value || '';
-      fullOutput += text;
-
-      // Check if command completion signal with exit code
-      const [, osc, , , code] = text.match(/\x1b\]654;([^\x07=]+)=?((-?\d+):(\d+))?\x07/) || [];
-
-      if (osc === 'exit') {
-        exitCode = parseInt(code, 10);
-      }
-
-      if (osc === waitCode) {
-        break;
-      }
-    }
-
-    return { output: fullOutput, exitCode };
   }
 }
 

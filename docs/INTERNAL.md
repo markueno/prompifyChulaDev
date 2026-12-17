@@ -1344,6 +1344,45 @@ cost and attack surface for zero benefit. Removing it means dropping the service
   `favicon.svg`) were still the original project's icon. `favicon.ico` is now the Prompify logo;
   `favicon.svg` is deleted. Browsers cache favicons, so a hard reload may be needed to see it.
 
+### Installs in the preview: what went wrong on 2026-12-16, and the terminal fix (2026-12-17)
+
+Investigated from the production client trace of the CRM food-ordering chat (`…96e07fdb`), 07:49–09:15
+UTC: `docker logs --since 4h -t prompify-app 2>&1 | grep client-trace`, filtered for
+`action-shell|action-start|shell-command|autofix|autostart|dev-server|preview-recovery`.
+
+- **The kit download from codeload.github.com failed for a while, then worked.** The first installs
+  ended with `ECONNRESET … socket hang up` (07:51); by 08:27 `fetch` of the same URL inside the
+  preview returned 200 with all 109,822 bytes, and `npm install` succeeded at 09:06. Nothing changed
+  at GitHub: codeload's `Access-Control-Allow-Origin: https://render.githubusercontent.com` is years
+  old and irrelevant (WebContainer requests go through StackBlitz's proxy). A similar codeload
+  "socket hang up" inside StackBlitz is stackblitz/webcontainer-core#1380 (2024, closed not planned).
+  **Decision: keep the codeload URLs; no npm publishing.** The AI's own "fix" (`"^1.0.0"`, a version
+  that is not on npm) caused the later `E404`.
+- **The builder turned one failed download into an hour of failures.** Seen in the trace:
+  (1) the terminal lost track of its commands: commands "ended" after 0 ms with another command's
+  exit code (`npm install --no-audit` "succeeded" in 1 ms), commands were typed into a busy line
+  (`npm ru dev❯ npm ru de❯ …`), and four callers waited 9 minutes for a prompt (09:06–09:15);
+  (2) every reopen of the chat replayed its old shell / start actions (`npm install` → start →
+  `npm install --fetch-retries…` → start, ~50 s after each load, killing each other);
+  (3) the start action's background install was killed by the next action's Ctrl+C 2 s later;
+  (4) the auto-start of each artifact fired together (2–3 at once) and fought over the terminal;
+  (5) a half-finished `node_modules` counted as installed (`vite: command not found` without a
+  reinstall); (6) preview recovery and auto-fix fired while installs still ran.
+- **Fixed (1), 2026-12-17: `BoltShell` (`utils/shell.ts`).** Callers each read the shared output
+  stream, so reports went to whichever read first, and only the first report in a chunk was
+  looked at. Now one loop reads the output and handles every report (`parseOscEvents`); commands run
+  one at a time in arrival order; each waits for the prompt that answers its own Ctrl+C before it is
+  typed; a long-running command (start actions, auto-start, restarts, and shell actions that end in a
+  dev server, `isDevServerCommand`) is stopped by the next command, but anything else (installs) is
+  left to finish, and is only stopped after 10 minutes of blocking the line. Tests:
+  `utils/shell.spec.ts` (fake jsh). **Still open: (2)–(6)**, to be done one at a time, each checked
+  against the trace after deploying.
+- **Auto-fix no longer handles network errors.** The AI was asked twice to "fix the code" for a
+  failed download; it retried the install, deleted the lock file and guessed package names.
+  `lib/runtime/network-errors.ts` (`isNetworkError`) makes `Chat.client.tsx` skip auto-fix for those,
+  and for the "command not found" that follows within 5 minutes; the error card stays up (which also
+  pauses the preview recovery) and a toast says to try again.
+
 ### Builder: project leaks between chats, scrolling, command noise (2026-12-15)
 
 Found while testing the GCP copy (the same code runs on Huawei). A fresh "startup landing page" came

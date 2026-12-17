@@ -10,7 +10,7 @@ import type { PreviewsStore } from '~/lib/stores/previews';
 import { chatId } from '~/lib/persistence';
 import { bumpDataProxyVersion } from '~/lib/stores/data-version';
 import { trace, traceStart } from '~/lib/diagnostics/clientTrace';
-import { shouldSkipShellCommand } from './shell-commands';
+import { isDevServerCommand, shouldSkipShellCommand } from './shell-commands';
 
 const logger = createScopedLogger('ActionRunner');
 
@@ -519,10 +519,15 @@ export class ActionRunner {
       unreachable('Shell terminal not found');
     }
 
-    const resp = await shell.executeCommand(this.runnerId.get(), action.content, () => {
-      logger.debug(`[${action.type}]:Aborting Action\n\n`, action);
-      action.abort();
-    });
+    const resp = await shell.executeCommand(
+      this.runnerId.get(),
+      action.content,
+      () => {
+        logger.debug(`[${action.type}]:Aborting Action\n\n`, action);
+        action.abort();
+      },
+      { longRunning: isDevServerCommand(action.content) }
+    );
     logger.debug(`${action.type} Shell Response: [exit code:${resp?.exitCode}]`);
 
     if (resp?.exitCode != 0) {
@@ -555,10 +560,15 @@ export class ActionRunner {
       );
     }
 
-    const resp = await shell.executeCommand(this.runnerId.get(), action.content, () => {
-      logger.debug(`[${action.type}]:Aborting Action\n\n`, action);
-      action.abort();
-    });
+    const resp = await shell.executeCommand(
+      this.runnerId.get(),
+      action.content,
+      () => {
+        logger.debug(`[${action.type}]:Aborting Action\n\n`, action);
+        action.abort();
+      },
+      { longRunning: true }
+    );
     logger.debug(`${action.type} Shell Response: [exit code:${resp?.exitCode}]`);
 
     /*
@@ -867,10 +877,15 @@ export class ActionRunner {
       }
 
       let interrupted = false;
-      const resp = await shell.executeCommand(this.runnerId.get(), 'npm run dev', () => {
-        interrupted = true;
-        logger.debug('[auto-start] Aborted');
-      });
+      const resp = await shell.executeCommand(
+        this.runnerId.get(),
+        'npm run dev',
+        () => {
+          interrupted = true;
+          logger.debug('[auto-start] Aborted');
+        },
+        { longRunning: true }
+      );
 
       if (resp?.exitCode === 130 && !interrupted) {
         this.#restartDevServerIfDied('npm run dev');
@@ -929,9 +944,14 @@ export class ActionRunner {
     }
 
     let interrupted = false;
-    const resp = await shell.executeCommand(this.runnerId.get(), command, () => {
-      interrupted = true;
-    });
+    const resp = await shell.executeCommand(
+      this.runnerId.get(),
+      command,
+      () => {
+        interrupted = true;
+      },
+      { longRunning: true }
+    );
 
     if (resp?.exitCode === 130 && !interrupted) {
       this.#restartDevServerIfDied(command);

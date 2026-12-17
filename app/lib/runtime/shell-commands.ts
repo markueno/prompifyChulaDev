@@ -111,3 +111,21 @@ export function hasUnclosedQuote(command: string): boolean {
 export function shouldSkipShellCommand(command: string): boolean {
   return isPointlessShellCommand(command) || hasUnclosedQuote(command);
 }
+
+// A dev server: runs until stopped. `npm install && npm run dev` counts too (its last step).
+const DEV_SERVER =
+  /^(npm (run )?(dev|start|preview|serve)|pnpm (run )?(dev|start|preview)|yarn (dev|start|preview)|npx (vite|serve|next dev)|vite|serve)(\s|$)/;
+
+/**
+ * True when the command ends by starting a dev server, which never ends by itself. The AI sometimes
+ * writes one as a plain shell action instead of a start action; the terminal must treat it as
+ * long-running (the next command stops it) instead of waiting for it to finish.
+ */
+export function isDevServerCommand(command: string): boolean {
+  const steps = command
+    .split(/&&|\|\||;|\n/)
+    .map(step => step.trim())
+    .filter(Boolean);
+
+  return steps.length > 0 && DEV_SERVER.test(steps[steps.length - 1]);
+}
