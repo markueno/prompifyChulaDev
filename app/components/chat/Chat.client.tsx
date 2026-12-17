@@ -30,6 +30,7 @@ import { getTemplates, selectStarterTemplate } from '~/utils/selectStarterTempla
 import { logStore } from '~/lib/stores/logs';
 import { streamingState } from '~/lib/stores/streaming';
 import { noteUserMessage, startBuildChecks } from '~/lib/runtime/build-check';
+import { isNetworkError } from '~/lib/runtime/network-errors';
 import { filesToArtifacts } from '~/utils/fileUtils';
 
 const toastAnimation = cssTransition({
@@ -526,6 +527,7 @@ export const ChatImpl = memo(
     const autoFixTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const autoFixAttemptsRef = useRef(0);
     const lastAutoFixAtRef = useRef(0);
+    const lastNetworkErrorAtRef = useRef(0);
     const isLoadingRef = useRef(false);
     const { activeProviders, promptId, autoSelectTemplate, contextOptimizationEnabled } = useSettings();
     const customPromptTemplate = useStore(customPromptTemplateStore);
@@ -820,6 +822,26 @@ export const ChatImpl = memo(
           }
         } catch {
           // storage blocked — keep the default (on)
+        }
+
+        /*
+         * A download failed (npm could not reach a package host): no code change can fix that, so
+         * leave the error card up (it also pauses the preview recovery) instead of asking the AI.
+         * The "vite: command not found" that follows a failed install is the same problem.
+         */
+        const alertText = `${alert.title}\n${alert.description}\n${alert.content}`;
+        const followsNetworkError =
+          Date.now() - lastNetworkErrorAtRef.current < 5 * 60_000 &&
+          /command not found|Dependency installation failed/i.test(alertText);
+
+        if (isNetworkError(alertText) || followsNetworkError) {
+          lastNetworkErrorAtRef.current = Date.now();
+          trace('autofix-skip-network', `${alert.title}: ${alert.description}`);
+          toast.warn(
+            'A package download failed (network error). The AI cannot fix this in the code, so auto-fix is skipped. Try again in a minute.'
+          );
+
+          return;
         }
 
         // Rate limit: reset counter if enough time has passed since last auto-fix
