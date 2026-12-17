@@ -62,6 +62,7 @@ export class WorkbenchStore {
    * new generations are unaffected because their messageIds are never in `#reloadedMessages`.
    */
   #restoredFromSnapshot = false;
+  #tracedFileReplay = false;
 
   artifacts: Artifacts = import.meta.hot?.data.artifacts ?? map({});
 
@@ -428,6 +429,10 @@ export class WorkbenchStore {
   }
 
   setReloadedMessages(messages: string[]) {
+    if (messages.length !== this.#reloadedMessages.size) {
+      trace('reloaded-messages', `${messages.length} messages count as already applied`);
+    }
+
     this.#reloadedMessages = new Set(messages);
   }
 
@@ -436,6 +441,10 @@ export class WorkbenchStore {
    * Reset to false at the start of every chat load; set to true only after a successful mount.
    */
   setRestoredFromSnapshot(value: boolean) {
+    if (value !== this.#restoredFromSnapshot) {
+      trace('snapshot-flag', value ? 'on: old file writes are skipped' : 'off: old file writes run');
+    }
+
     this.#restoredFromSnapshot = value;
   }
 
@@ -615,6 +624,12 @@ export class WorkbenchStore {
     if (this.#restoredFromSnapshot && data.action.type === 'file' && this.#reloadedMessages.has(messageId)) {
       artifact.runner.actions.setKey(data.actionId, { ...action, status: 'complete', executed: true });
       return;
+    }
+
+    // Once per page: an old file write that runs (the reopen is replaying instead of using the snapshot).
+    if (data.action.type === 'file' && this.#reloadedMessages.has(messageId) && !this.#tracedFileReplay) {
+      this.#tracedFileReplay = true;
+      trace('file-replay', `old file writes are running (snapshot flag ${this.#restoredFromSnapshot ? 'on' : 'off'})`);
     }
 
     if (data.action.type === 'file') {

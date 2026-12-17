@@ -11,6 +11,7 @@
  */
 import { openDatabase, getSnapshot, setSnapshot } from '~/lib/persistence/db';
 import type { Snapshot } from './buildSnapshot';
+import { trace } from '~/lib/diagnostics/clientTrace';
 
 /*
  * Per-tab session token — persists across refreshes in the same tab (via
@@ -156,6 +157,8 @@ export async function loadSnapshot(chatId: string): Promise<Snapshot | null> {
     const res = await fetch(`/api/chats/${chatId}/version/latest`);
 
     if (!res.ok) {
+      trace('snapshot-load', `latest version request failed: HTTP ${res.status}`);
+
       if (db) {
         const cached = await getSnapshot(db, chatId);
 
@@ -168,7 +171,9 @@ export async function loadSnapshot(chatId: string): Promise<Snapshot | null> {
     }
 
     payload = (await res.json()) as LatestVersionResponse;
-  } catch {
+  } catch (error) {
+    trace('snapshot-load', `latest version request failed: ${error instanceof Error ? error.message : String(error)}`);
+
     if (db) {
       const cached = await getSnapshot(db, chatId);
 
@@ -181,6 +186,8 @@ export async function loadSnapshot(chatId: string): Promise<Snapshot | null> {
   }
 
   if (payload.version === null || !payload.manifest || !payload.urls) {
+    trace('snapshot-load', 'no saved version on the server');
+
     if (db) {
       const cached = await getSnapshot(db, chatId);
 
@@ -201,6 +208,7 @@ export async function loadSnapshot(chatId: string): Promise<Snapshot | null> {
       const cacheSession = (cached as any).sessionToken as string | undefined;
 
       if (cacheSession === currentSession) {
+        trace('snapshot-load', `v${payload.version} from this tab's cache`);
         return { manifest: cached.manifest, files: cached.files };
       }
     }
@@ -226,15 +234,23 @@ export async function loadSnapshot(chatId: string): Promise<Snapshot | null> {
     for (const [hash, content] of entries) {
       contentByHash.set(hash, content);
     }
-  } catch {
+  } catch (error) {
+    trace(
+      'snapshot-load',
+      `v${payload.version}: file download failed (${Object.keys(urls).length} files): ${error instanceof Error ? error.message : String(error)}`
+    );
+
     return null;
   }
 
   const files = reconstructFiles(manifest, contentByHash);
 
   if (!files) {
+    trace('snapshot-load', `v${payload.version}: a file is missing from the download`);
     return null;
   }
+
+  trace('snapshot-load', `v${payload.version} downloaded (${Object.keys(files).length} files)`);
 
   if (db) {
     try {

@@ -29,6 +29,7 @@ import {
 } from '~/lib/snapshots/scheduleSnapshot';
 import { MODEL_REGEX, PROVIDER_REGEX } from '~/utils/constants';
 import { enterChatRoute } from './staleChatGuard';
+import { trace, traceStart } from '~/lib/diagnostics/clientTrace';
 
 /*
  * Re-export so the `persistence/index.ts` barrel and direct imports from
@@ -141,25 +142,34 @@ async function restoreSnapshotForRewind(id: string, keptMessages: Message[]): Pr
 }
 
 async function restoreCodebaseSnapshot(id: string): Promise<boolean> {
+  const done = traceStart('snapshot-restore');
+
   try {
     const snapshot = await loadSnapshot(id);
 
     if (!snapshot) {
+      done('not restored: replaying messages instead');
       return false; // no snapshot (never saved, or unreachable) — fall back to message replay
     }
 
     await workbenchStore.mountSnapshot(snapshot.files);
     workbenchStore.setRestoredFromSnapshot(true);
+    done(`mounted ${Object.keys(snapshot.files).length} files`);
 
     return true;
   } catch (error) {
+    done(`failed: ${error instanceof Error ? error.message : String(error)}`);
     console.warn('Snapshot restore failed (falling back to message replay):', error);
+
     return false;
   }
 }
 
 /** Set by the server on a reply it saved because the browser could not (saveReplyIfMissing). */
 const RECOVERED_MARK = 'server-recovered';
+
+// How many times this page load started loading a chat (see the chat-load trace).
+let loadChatRuns = 0;
 
 const isRecovered = (m: Message) => Array.isArray(m.annotations) && m.annotations.includes(RECOVERED_MARK);
 
@@ -305,6 +315,10 @@ export function useChatHistory() {
           if (!activeRef.current) {
             return;
           }
+
+          // Which loads overlap (this effect re-runs when e.g. the signed-in user becomes known).
+          loadChatRuns += 1;
+          trace('chat-load', `run ${loadChatRuns}: user ${user?.id ? 'known' : 'not known yet'}`);
 
           // Day 9b — clear any restore flag from a previously-loaded chat before this load.
           if (snapshotsEnabled) {
