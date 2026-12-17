@@ -11,6 +11,7 @@ import { chatId } from '~/lib/persistence';
 import { bumpDataProxyVersion } from '~/lib/stores/data-version';
 import { trace, traceStart } from '~/lib/diagnostics/clientTrace';
 import { isDevServerCommand, shouldSkipShellCommand } from './shell-commands';
+import { migrateKitPackages } from './kit-packages';
 
 const logger = createScopedLogger('ActionRunner');
 
@@ -519,6 +520,10 @@ export class ActionRunner {
       unreachable('Shell terminal not found');
     }
 
+    if (/\b(npm|pnpm|yarn|npx)\b/.test(action.content)) {
+      await this.#migrateKitPackages();
+    }
+
     const resp = await shell.executeCommand(
       this.runnerId.get(),
       action.content,
@@ -796,7 +801,55 @@ export class ActionRunner {
    * exists (faster, uses the lock file directly). Returns undefined when nothing needed
    * installing, otherwise the install command's result for the caller to judge.
    */
+  /*
+   * Apps made before 2026-12-17 install the CRM / Inventory kit from GitHub, which fails inside the
+   * preview (see kit-packages.ts). Point them at the npm copy before npm runs. Best-effort: on any
+   * error npm simply runs as before.
+   */
+  async #migrateKitPackages() {
+    try {
+      const webcontainer = await this.#webcontainer;
+      let packageJson: string;
+
+      try {
+        packageJson = await webcontainer.fs.readFile('package.json', 'utf-8');
+      } catch {
+        return;
+      }
+
+      let packageLock: string | undefined;
+
+      try {
+        packageLock = await webcontainer.fs.readFile('package-lock.json', 'utf-8');
+      } catch {
+        packageLock = undefined;
+      }
+
+      const migration = migrateKitPackages(packageJson, packageLock);
+
+      if (migration.migrated.length === 0) {
+        return;
+      }
+
+      if (migration.packageJson !== undefined) {
+        await webcontainer.fs.writeFile('package.json', migration.packageJson);
+      }
+
+      if (migration.packageLock === null) {
+        await webcontainer.fs.rm('package-lock.json', { force: true });
+      } else if (migration.packageLock !== undefined) {
+        await webcontainer.fs.writeFile('package-lock.json', migration.packageLock);
+      }
+
+      trace('kit-migrated', migration.migrated.join(', '));
+    } catch (error) {
+      logger.warn('Could not point the kit dependencies at npm', error);
+    }
+  }
+
   async #installDependenciesIfMissing(shell: BoltShell) {
+    await this.#migrateKitPackages();
+
     const webcontainer = await this.#webcontainer;
 
     try {

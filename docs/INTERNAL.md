@@ -1350,14 +1350,29 @@ Investigated from the production client trace of the CRM food-ordering chat (`�
 UTC: `docker logs --since 4h -t prompify-app 2>&1 | grep client-trace`, filtered for
 `action-shell|action-start|shell-command|autofix|autostart|dev-server|preview-recovery`.
 
-- **The kit download from codeload.github.com failed for a while, then worked.** The first installs
-  ended with `ECONNRESET … socket hang up` (07:51); by 08:27 `fetch` of the same URL inside the
-  preview returned 200 with all 109,822 bytes, and `npm install` succeeded at 09:06. Nothing changed
-  at GitHub: codeload's `Access-Control-Allow-Origin: https://render.githubusercontent.com` is years
-  old and irrelevant (WebContainer requests go through StackBlitz's proxy). A similar codeload
-  "socket hang up" inside StackBlitz is stackblitz/webcontainer-core#1380 (2024, closed not planned).
-  **Decision: keep the codeload URLs; no npm publishing.** The AI's own "fix" (`"^1.0.0"`, a version
-  that is not on npm) caused the later `E404`.
+- **Why the kit download fails (proven 2026-12-17, in the preview's own terminal).** Inside the
+  WebContainer, StackBlitz's network relay drops (`socket hang up` / `ECONNRESET`) any request to a
+  non-npm host that carries a header it does not know. npm sends `pacote-integrity: <sha512>` whenever
+  it already knows a package's checksum — i.e. whenever the lock file holds it, which every saved
+  project does. Results: codeload plain ✅, codeload with npm's normal headers (`user-agent`,
+  `pacote-req-type`, `pacote-pkg-id`, `npm-command`) ✅, codeload with `pacote-integrity` (short or
+  long value) ❌, codeload with an invented `x-test` header ❌, registry.npmjs.org with
+  `pacote-integrity` ✅, the same headers to codeload from outside the preview ✅. `npm pack <codeload
+  url>` showed the pattern in every run: two downloads without the checksum work, the third (with it)
+  fails 3× and npm falls back to its cache after ~71 s; `npm install` with a lock file fails after
+  ~71 s (npm's retry schedule). It only ever worked without a lock file (the Nov 27 test, and twice
+  after the AI ran `rm -f package-lock.json`). Nothing changed at GitHub. Removing the checksum from
+  the lock is no fix: npm writes it back on the next install.
+- **Fix: the kits are on the npm registry** (`prompify-crm-kit@1.0.0`, `prompify-admin-kit@1.0.0`,
+  published 2026-12-17 from `../prompify-templates/crm-kit` and `admin-kit`; the npm account needs 2FA
+  to publish). `crm-v2` / `inventory-v2` depend on `"1.0.0"` (npm's own `npm install …@1.0.0
+  --save-exact`, so the lock files are npm's). The published `dist/` equals the GitHub tag's apart from
+  CRLF line endings inside three dev-only "guesser" files. Apps made before that are switched
+  automatically: `lib/runtime/kit-packages.ts` (`migrateKitPackages`) rewrites package.json and the
+  lock entry (version, resolved, integrity — the same three fields npm itself changes) before any
+  npm/pnpm/yarn/npx shell action and before the auto-install (`ActionRunner.#migrateKitPackages`).
+  **A new kit version means: bump the version, `npm publish`, update `KIT_PACKAGES` (tarball +
+  integrity from `npm pack --dry-run --json`) and the templates.**
 - **The builder turned one failed download into an hour of failures.** Seen in the trace:
   (1) the terminal lost track of its commands: commands "ended" after 0 ms with another command's
   exit code (`npm install --no-audit` "succeeded" in 1 ms), commands were typed into a busy line
